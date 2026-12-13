@@ -14,6 +14,7 @@ pub mod h264;
 pub mod intc;
 pub mod machine;
 pub mod mmal;
+pub mod pi1;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod mt;
 pub mod periph;
@@ -138,7 +139,7 @@ impl Model {
     /// UART (the PL011 is wired to Bluetooth on every member), serial1 the PL011, which Linux
     /// numbers `ttyAMA1` by that alias; 32-bit kernels by default.
     pub fn firmware(self) -> bcm2711::boot::Firmware<'static> {
-        bcm2711::boot::Firmware { sections: self.config_sections(), arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true, audio: true, kernels: &["kernel8.img"] }
+        bcm2711::boot::Firmware { sections: self.config_sections(), arm64_default: false, kernel32_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true, audio: true, kernels: &["kernel8.img"] }
     }
 }
 

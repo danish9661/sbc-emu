@@ -47,7 +47,7 @@ const APPROVED: &[(&str, &str, &str)] = &[
     ("starfive-jh7110", "Pwmdac", "capture"),               // --audio-out, what was recorded
     ("starfive-jh7110", "Soc", "audio_source board"),       // --audio-out, which output it records; the board (the snapshot's board name)
     ("starfive-jh7110", "Xhci", "trace"),                   // debugging output
-    ("sbc-net", "VirtualNet", "log nat"),                   // debugging output; host sockets
+    ("sbc-net", "VirtualNet", "log nat external bridge egress ingress"), // debugging output; host sockets; the external uplink's mode (external, bridge) and its queues (egress, ingress), host-side like the NAT
 ];
 
 fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -57,17 +57,91 @@ fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// The text between the brackets that open at `s[0]`.
-fn group(s: &str) -> &str {
-    let mut depth = 0;
-    for (k, c) in s.char_indices() {
-        match c {
-            '(' | '{' | '[' => depth += 1,
-            ')' | '}' | ']' => { depth -= 1; if depth == 0 { return &s[1..k]; } }
-            _ => {}
+/// If a string, byte-string, char or raw-string literal starts at `s[i]`, the index just past it.
+/// A lifetime (`'a`, `'static`) is not a char literal: no `'` follows its first byte.
+fn literal_end(s: &[u8], i: usize) -> Option<usize> {
+    if i >= s.len() { return None; }
+    // Raw strings `r"..."`, `r#"..."#`, `br#"..."#`: no escapes, a `"` alone does not end one.
+    if (i == 0 || !(s[i - 1].is_ascii_alphanumeric() || s[i - 1] == b'_')) && matches!(s[i], b'r' | b'b') {
+        let mut k = i + usize::from(s[i] == b'b');
+        if k < s.len() && s[k] == b'r' {
+            let start = k + 1;
+            k = start;
+            while k < s.len() && s[k] == b'#' { k += 1; }
+            if k < s.len() && s[k] == b'"' {
+                let hashes = k - start;
+                let mut p = k + 1;
+                while p < s.len() {
+                    if s[p] == b'"' {
+                        let (mut q, mut h) = (p + 1, 0);
+                        while q < s.len() && s[q] == b'#' && h < hashes { q += 1; h += 1; }
+                        if h == hashes { return Some(q); }
+                    }
+                    p += 1;
+                }
+                return Some(s.len());
+            }
         }
     }
-    s
+    match s[i] {
+        b'"' => {
+            let mut j = i + 1;
+            while j < s.len() {
+                match s[j] { b'\\' => j += 2, b'"' => return Some(j + 1), _ => j += 1 }
+            }
+            Some(s.len())
+        }
+        b'\'' if i + 1 < s.len() && s[i + 1] == b'\\' => {
+            let mut j = i + 1;
+            while j < s.len() {
+                match s[j] { b'\\' => j += 2, b'\'' => return Some(j + 1), _ => j += 1 }
+            }
+            None
+        }
+        b'\'' if i + 2 < s.len() && s[i + 1] != b'\'' && s[i + 2] == b'\'' => Some(i + 3),
+        _ => None,
+    }
+}
+
+/// `//` comments out, keeping literals whole: a `//` inside a string (`"ws://..."`) is not a comment.
+fn strip_line_comments(src: &str) -> String {
+    let s = src.as_bytes();
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'/' && s.get(i + 1) == Some(&b'/') {
+            while i < s.len() && s[i] != b'\n' { i += 1; }
+        } else if let Some(end) = literal_end(s, i) {
+            out.extend_from_slice(&s[i..end]);
+            i = end;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// The index of the bracket matching the one at `s[0]`, ignoring brackets inside literals.
+fn group_close(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if let Some(end) = literal_end(b, i) { i = end; continue; }
+        match b[i] {
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => { depth -= 1; if depth == 0 { return Some(i); } }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The text between the brackets that open at `s[0]` (all of `s`, if they never close).
+fn group(s: &str) -> &str {
+    match group_close(s) { Some(k) => &s[1..k], None => s }
 }
 
 fn fields(list: &str) -> impl Iterator<Item = String> + '_ {
@@ -89,11 +163,13 @@ fn every_skipped_field_is_approved() {
             if f.ends_with("emu-core/src/snap.rs") { continue; } // the macros themselves
             let text = std::fs::read_to_string(&f).unwrap();
             // without comments and the tests (which may come anywhere), one space between words
-            let text: String = text.lines().map(|l| l.split("//").next().unwrap()).collect::<Vec<_>>().join("\n");
+            let text = strip_line_comments(&text);
             let mut text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
             while let Some(at) = text.find("#[cfg(test)] mod tests {") {
                 let body = at + "#[cfg(test)] mod tests ".len();
-                let end = body + group(&text[body..]).len() + 2;
+                let close = group_close(&text[body..]).unwrap_or_else(|| panic!("{}: `#[cfg(test)] mod tests` at byte {at} never closes (range {body}..{} in {} bytes)", f.display(), text.len(), text.len()));
+                let end = body + close + 1;
+                assert!(end <= text.len(), "{}: tests range {at}..{end} out of bounds for {} bytes", f.display(), text.len());
                 text.replace_range(at..end, "");
             }
             for (at, _) in text.match_indices("snap_struct!") {

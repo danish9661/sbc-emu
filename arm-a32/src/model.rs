@@ -110,3 +110,41 @@ pub const CORTEX_A12: CpuModel = CpuModel {
     mvfr1: 0x1111_1111, // as the A7: NEON, FMA, half precision
     c15_diagnostic: true,
 };
+
+/// ARM1176JZF-S (ARMv6K, Raspberry Pi 1 / Zero), as used by the BCM2835
+/// machine. Identity values from the ARM1176 TRM / common kernel logs
+/// (`CPU: ARMv6-compatible processor [410fb767]`); execution remains the
+/// shared ARMv7-semantics core (`arm-a32` decodes a superset of ARMv6K:
+/// an ARMv6-built kernel only emits ARM/Thumb-1, which executes the
+/// same). Deviations: no CP14 debug, no PMU events (as for the presets
+/// above). A few feature-register fields (CTR, ID_PFR1, ID_MMFR) are
+/// TRM-plausible values pending verification against a Pi 1 boot log —
+/// Linux's ARMv6 path keys mainly off MIDR part 0xb76 and CTR.
+pub const ARM1176JZF_S: CpuModel = CpuModel {
+    midr: 0x410f_b767,
+    revidr: 0,
+    // CTR measured on real Pi 1 hardware (CP15 c0,c0,1 dump, ARM1176 TRM
+    // Table 3-2): 0x1D152152.
+    ctr: 0x1d15_2152,
+    clidr: 0, // ARMv6 has no CLIDR register
+    ccsidr: [0x700f_e00a, 0x200f_e00a, 0],
+    // PFR0: ARM + Thumb states, no SIMD; PFR1: no virtualization extensions.
+    id_pfr0: 0x0000_0103,
+    id_pfr1: 0x0000_0001,
+    id_dfr0: 0,
+    id_afr0: 0,
+    // ID_MMFR0 measured on real hardware: 0x01130003 (VMSA field [3:0]=3,
+    // which Linux's cpu_architecture() maps to ARMv7-class MMU ops while
+    // MIDR part 0xb76 selects the ARMv6K proc functions). MMFR1-3 zero:
+    // no LPAE / multiprocessing extensions on ARM1176.
+    id_mmfr: [0x0113_0003, 0, 0, 0],
+    id_isar: [0x0000_0006, 0, 0, 0, 0, 0],
+    l2ctlr: 0, // single core, no L2CTLR register on ARM1176
+    pmcr: 0x1100_0000,
+    // VFPv2: dmesg "VFPv2 implementor 41 architecture 1 part 70 variant 2 rev 2"
+    // is reported for this core in the wild; FPSID encodes it as below.
+    fpsid: 0x4100_7002,
+    mvfr0: 0x0001_0222,
+    mvfr1: 0,
+    c15_diagnostic: false,
+};

@@ -154,7 +154,10 @@ fn pi5_checks_the_rp1s_network_options_before_opening_images() {
     // the RP1's Ethernet: --net as on the other boards, --hostfwd only with nat
     let output = run(&["run", "--board", "pi5", "--kernel", k, "--net", "bogus"]);
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("nat, local, none or lockstep") && !stderr.contains("sbc-board-test-kernel"), "{stderr}");
+    assert!(stderr.contains("nat, local, none, gateway or lockstep") && !stderr.contains("sbc-board-test-kernel"), "{stderr}");
+    // gateway (like lockstep) is its own --net value: --hostfwd still needs nat
+    let output = run(&["run", "--board", "pi5", "--kernel", k, "--net", "gateway", "--hostfwd", "tcp::2222-:22"]);
+    assert!(String::from_utf8(output.stderr).unwrap().contains("--hostfwd needs --net nat"));
     let output = run(&["run", "--board", "pi5", "--kernel", k, "--net", "local", "--hostfwd", "tcp::2222-:22"]);
     assert!(String::from_utf8(output.stderr).unwrap().contains("--hostfwd needs --net nat"));
     let output = run(&["run", "--board", "pi5", "--kernel", k, "--hostfwd", "udp::2222-:22"]);

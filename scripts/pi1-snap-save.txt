@@ -1,0 +1,14 @@
+# Pi 1 snapshot save cell (run A of the pair; restore is
+# scripts/pi1-snap-restore.txt with --restore):
+#   sbc-emu run --board pi1b --model zerow --kernel cache/pi1/kernel.img \
+#     --initrd cache/pi1/pi1-initramfs-modules.cpio --net none \
+#     --script scripts/pi1-snap-save.txt --timeout 600
+# Sets a shell variable the restore cell reads back: if the restore
+# rebooted instead of resuming, X would be empty there.
+wait-serial busybox shell
+serial echo CELL_SNAP_START; X=41; echo X_IS=$X\r
+wait-serial X_IS=41
+save cache/pi1/pi1-snap.snap
+serial echo PI1SNAP_SAVED_$((40+2))\r
+wait-serial PI1SNAP_SAVED_42
+quit

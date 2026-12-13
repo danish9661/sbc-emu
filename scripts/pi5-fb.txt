@@ -1,0 +1,22 @@
+# Raspberry Pi 5, direct boot: the stock kernel binds the firmware simplefb (in the
+# top 16 MiB of RAM, outside the RAM Linux is given) and fbcon shows text written to
+# /dev/tty1; the screenshot is the framebuffer's contents. The shell stays on the debug
+# UART (ttyAMA10), so every value is waited for on serial; the echoed command line
+# cannot match ($((...)) and quotes, as in pi5-kernel.txt).
+#   sbc-emu run --board pi5 --kernel cache/pi5/Image --dtb cache/pi5/bcm2712-rpi-5-b.dtb \
+#     --initrd cache/pi5/initramfs.cpio --script scripts/pi5-fb.txt \
+#     --screenshot out-d/pi5-fb.png --timeout 120 --net none
+wait-serial pi5#
+serial echo FB0_$(test -c /dev/fb0 && echo PRESENT)\r
+wait-serial FB0_PRESENT
+serial cat /sys/class/graphics/fb0/name; echo NAME_RC_$?\r
+wait-serial NAME_RC_0
+serial echo VS_$(cat /sys/class/graphics/fb0/virtual_size)\r
+wait-serial VS_1024,768
+serial printf '\033[2J\033[H' > /dev/tty1; echo CLEAR_RC_$?\r
+wait-serial CLEAR_RC_0
+serial echo PI5_FB_TEXT_42 > /dev/tty1; echo TTY1_RC_$?\r
+wait-serial TTY1_RC_0
+sleep 1
+screenshot out-d/pi5-fb.png
+serial poweroff -f\r

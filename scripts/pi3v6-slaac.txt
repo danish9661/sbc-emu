@@ -1,0 +1,21 @@
+# Pi 3B+ IPv6 SLAAC via gateway RA (round 3, worker G).
+# Guest bytes: Pi 4 IPv6 fixture kernel + gateway initramfs
+# (scripts/pi4-gateway-fixture.sh): CONFIG_IPV6=y kernel tried on
+# bcm2837; gateway init forces accept_ra=1, DHCPs, prints SBCNET_READY.
+# Fresh gateway per cell => first sbc- room prefix fd00:10::/64.
+#   sbc-emu run --board pi3b --model 3b+ \
+#     --kernel cache/pi4-gateway/Image \
+#     --initrd cache/pi4-gateway/initramfs-gateway.cpio \
+#     --smp 1 --no-display --net gateway \
+#     --gateway-url ws://127.0.0.1:5041/api/network-gateway \
+#     --script scripts/pi3v6-slaac.txt --timeout 600
+wait-serial SBCNET_READY
+sleep 3
+serial cat /tmp/lease; cat /proc/net/if_inet6; cat /proc/net/ipv6_route; ifconfig eth0; echo DONE1-$((6*7))\n
+wait-serial DONE1-42
+sleep 8
+serial cat /proc/net/if_inet6; echo DONE2-$((6*7))\n
+wait-serial DONE2-42
+serial ping6 -c 2 -W 3 fe80::1; echo P6LL_RC=$?; ping6 -c 2 -W 3 fd00:10::1; echo P6ULA_RC=$?; echo DONE3-$((6*7))\n
+wait-serial DONE3-42
+quit

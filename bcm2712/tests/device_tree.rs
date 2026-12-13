@@ -16,7 +16,7 @@ fn stock() -> Option<Vec<u8>> {
 }
 
 fn prepared(stock: &[u8]) -> (Node, Vec<&'static str>) {
-    let b = BootInfo { model: bcm2712::MODEL, revision: 0xb0_4170, serial: 1, ram: 2 << 30, cmdline: "", initrd: None, cpus: 4 };
+    let b = BootInfo { model: bcm2712::MODEL, revision: 0xb0_4170, serial: 1, ram: 2 << 30, fb: None, cmdline: "", initrd: None, cpus: 4 };
     let (blob, missing) = fdt::prepare(stock, &b).unwrap();
     (Node::parse(&blob).unwrap(), missing)
 }

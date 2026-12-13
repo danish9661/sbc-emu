@@ -13,8 +13,12 @@ pub struct BootInfo<'a> {
     pub model: &'a str,
     pub revision: u32,
     pub serial: u64,
-    /// RAM from physical 0
+    /// RAM given to Linux, from physical 0 (below the firmware framebuffer's slot when
+    /// `fb` is present, as the Pi 4's boot passes its Linux RAM)
     pub ram: u64,
+    /// the firmware-allocated framebuffer Linux is handed as a `simple-framebuffer`:
+    /// (base, width, height, stride); None: no display (`--no-display`)
+    pub fb: Option<(u64, u32, u32, u32)>,
     /// `cmdline.txt` (or `--append`), after the tree's own base arguments
     pub cmdline: &'a str,
     pub initrd: Option<(u64, u64)>,
@@ -62,7 +66,7 @@ pub const UNMODELLED: &[(&str, &str)] = &[
     ("/soc@107c000000/hdmi@7c701400", "HDMI: not planned"),
     ("/soc@107c000000/hdmi@7c706400", "HDMI: not planned"),
     ("/soc@107c000000/intc@7d503000", "the firmware display's interrupt controller: not planned"),
-    ("/soc@107c000000/fb", "the firmware framebuffer: not planned"),
+    ("/soc@107c000000/fb", "the stock firmware framebuffer driver (brcm,bcm2708-fb): the firmware simplefb node is added instead (see `BootInfo::fb`)"),
     ("/axi/iommu@5100", "display and camera IOMMUs: not planned"),
     ("/axi/iommu@5200", "display and camera IOMMUs: not planned"),
     ("/axi/iommu@5280", "display and camera IOMMUs: not planned"),
@@ -72,6 +76,7 @@ pub const UNMODELLED: &[(&str, &str)] = &[
     ("/axi/codec@800000", "HEVC decoder: not planned"),
     ("/axi/pisp_be@880000", "camera ISP: not planned"),
     ("/axi/v3d@2000000", "V3D 7.1 GPU: not planned"),
+    ("/axi/gpu", "V3D 7.1 GPU (vc6, the vc4 driver's platform node): not planned"),
     // the real-time clock is the firmware's (through the mailbox): a later step
     ("/soc@107c000000/rpi_rtc", "the firmware's real-time clock: a later step"),
     // the cores' performance monitors: the CPU model has none
@@ -171,6 +176,20 @@ pub fn prepare(stock: &[u8], b: &BootInfo) -> Result<(Vec<u8>, Vec<&'static str>
         Some(eth) => eth.set("local-mac-address", MAC.to_vec()),
         None => missing.push(RP1_ETH),
     }
+    // the firmware framebuffer, as the Pi 4's firmware hands it over: a root
+    // `simple-framebuffer` node over the mailbox's slot (outside the RAM above, so the
+    // allocator never gives it out). The stock `fb` driver node stays disabled (above)
+    // and the vc4 KMS nodes stay off, so simplefb/fbcon is the console on the display.
+    if let Some((base, w, h, stride)) = b.fb {
+        let fb = root.child_mut(&format!("framebuffer@{base:x}"));
+        fb.set_str("compatible", "simple-framebuffer");
+        fb.set_cells("reg", &[(base >> 32) as u32, base as u32, ((stride as u64 * h as u64) >> 32) as u32, (stride as u64 * h as u64) as u32]);
+        fb.set_cells("width", &[w]);
+        fb.set_cells("height", &[h]);
+        fb.set_cells("stride", &[stride]);
+        fb.set_str("format", "a8r8g8b8");
+        fb.set_str("status", "okay");
+    }
     // --smp: the cores past the count are not there
     if let Some(cpus) = find_mut(&mut root, "/cpus") {
         cpus.children.retain(|c| {
@@ -227,6 +246,7 @@ pub(crate) mod tests {
     #[test]
     fn the_firmware_adjustments() {
         let b = BootInfo { model: "Raspberry Pi 5 Model B Rev 1.0", revision: 0xc0_4170, serial: 0x1122_3344_5566_7788, ram: 4 << 30,
+                           fb: Some(((4 << 30) - (16 << 20), 1024, 768, 4096)),
                            cmdline: "console=ttyAMA10,115200 root=/dev/mmcblk0p2", initrd: Some((0x400_0000, 0x500_0000)), cpus: 2 };
         let (blob, missing) = prepare(&stock_like(), &b).unwrap();
         let t = Node::parse(&blob).unwrap();
@@ -250,6 +270,15 @@ pub(crate) mod tests {
         for p in ["ethernet@100000", "usb@200000"] { assert!(enabled(find(&t, &format!("{RP1}/{p}")).unwrap()), "{p}"); }
         for p in ["serial@30000", "dma@188000"] { assert!(!enabled(find(&t, &format!("{RP1}/{p}")).unwrap()), "{p}"); }
         assert_eq!(find(&t, RP1_ETH).unwrap().prop("local-mac-address").unwrap(), MAC);
+        // the firmware framebuffer: a root simple-framebuffer over the slot above the RAM
+        // Linux was given, with the tree's 2+2 cells
+        let fb = find(&t, "/framebuffer@ff000000").unwrap();
+        assert!(enabled(fb));
+        assert_eq!(prop_str(fb, "compatible").as_deref(), Some("simple-framebuffer"));
+        assert_eq!(fb.prop("reg").unwrap(), &[0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x30, 0, 0][..]);
+        assert_eq!(fb.prop("width").unwrap(), &[0, 0, 4, 0][..]);
+        assert_eq!(fb.prop("stride").unwrap(), &[0, 0, 0x10, 0][..]);
+        assert_eq!(prop_str(fb, "format").as_deref(), Some("a8r8g8b8"));
         // --smp 2: two cores left, the cache node stays
         let names: Vec<&str> = find(&t, "/cpus").unwrap().children.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["cpu@0", "cpu@1", "l3-cache"]);
@@ -261,7 +290,7 @@ pub(crate) mod tests {
         f.begin("");
         f.strs("compatible", &["raspberrypi,4-model-b", "brcm,bcm2711"]);
         f.end();
-        let b = BootInfo { model: "", revision: 0, serial: 0, ram: 1 << 30, cmdline: "", initrd: None, cpus: 4 };
+        let b = BootInfo { model: "", revision: 0, serial: 0, ram: 1 << 30, fb: None, cmdline: "", initrd: None, cpus: 4 };
         assert!(prepare(&f.finish(), &b).unwrap_err().contains("BCM2712"));
     }
 }

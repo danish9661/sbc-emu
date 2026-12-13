@@ -76,6 +76,14 @@ impl Thermal {
         }
     }
     pub fn write(&mut self, off: u64, v: u32) { if off == 0 { self.ctl = v; } }
+    pub fn save_state(&self, w: &mut emu_core::snap::W) {
+        w.tag("thermal2835-v1"); w.u32(self.ctl); w.u32(self.temp_mc as u32);
+    }
+    pub fn load_state(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
+        r.tag("thermal2835-v1")?;
+        self.ctl = r.u32()?; self.temp_mc = r.u32()? as i32;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

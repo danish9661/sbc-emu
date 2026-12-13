@@ -1,0 +1,24 @@
+# Pi 1 (BCM2835) DWC2 USB keyboard cell: the keyboard the machine attaches
+# on the DWC2 root port is enumerated by the stock kernel's dwc2 module
+# (insmod'ed by the modules fixture init), shows up under
+# /sys/bus/usb/devices as 1-1, binds hid-generic, and a keystroke injected
+# from the host script (`type`, the board's USB keyboard) arrives as an
+# input event on the guest's evdev node. The leading sleep 2 lets the
+# enumeration the insmod started finish (it completes ~0.5 s of guest time
+# after the dwc2 probe, just after the shell banner); the $((40+2))-style
+# markers are produced-only, so the waits cannot match the typed echo.
+#   sbc-emu run --board pi1b --model zerow --kernel cache/pi1/kernel.img \
+#     --initrd cache/pi1/pi1-initramfs-modules.cpio --net none \
+#     --script scripts/pi1-usb.txt --timeout 600
+wait-serial busybox shell
+serial sleep 2; echo CELL_USB_START; ls /sys/bus/usb/devices; cat /sys/bus/usb/devices/1-1/product 2>/dev/null; cat /sys/bus/usb/devices/1-1/idVendor /sys/bus/usb/devices/1-1/idProduct 2>/dev/null; dmesg | grep -i -E 'dwc2|usb 1-1|hid-generic|input:.*[Kk]eyboard'; for d in /sys/class/input/event*/device/name; do echo "$d $(cat $d 2>/dev/null)"; done; echo CELL_USB_END$((1))\r
+wait-serial CELL_USB_END1
+serial EV=""; for d in /sys/class/input/event*; do case "$(cat $d/device/name 2>/dev/null)" in *Virtual*USB*Keyboard*) EV=$(basename $d);; esac; done; echo USBEV=$EV; cat /dev/input/$EV > /tmp/usbkeys.raw & echo $! > /tmp/usbkeys.pid; sleep 1; echo CAPTURE$((40+2))\r
+wait-serial CAPTURE42
+type x
+serial sleep 2; kill $(cat /tmp/usbkeys.pid) 2>/dev/null; sleep 1; wc -c /tmp/usbkeys.raw; hexdump /tmp/usbkeys.raw | head -10; [ $(wc -c < /tmp/usbkeys.raw) -gt 0 ] && echo USBKEY_BYTES$((60+6)); echo USBKEY_END$((1))\r
+wait-serial USBKEY_BYTES66
+wait-serial USBKEY_END1
+serial echo $(uname -r) PI1USB_OK_$((40+2))\r
+wait-serial PI1USB_OK_42
+quit

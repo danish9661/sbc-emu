@@ -4,7 +4,7 @@
 //! been pushed into the FIFO (TXW asks for them); reads complete at once, with the bytes in the
 //! RX FIFO. DONE, TXW and RXR are reported in S and raise the interrupt when enabled (INTD,
 //! INTT, INTR). No device at the address: ERR (NACK) with DONE.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 const C_READ: u32 = 1 << 0;
 const C_CLEAR: u32 = 3 << 4;
@@ -44,11 +44,16 @@ pub struct I2c {
     pub bme280_present: bool,
     /// other devices on the bus
     pub devices: Vec<Box<dyn I2cDevice + Send>>,
+    /// Generic host-installed I2C devices (address 0..=127). Additive: with no
+    /// entry the stock BME280/NACK behaviour is unchanged.
+    host: BTreeMap<u8, HostI2c>,
+    /// Guest writes captured for the host (addr, bytes), in order.
+    writes: Vec<(u8, Vec<u8>)>,
 }
 
 impl I2c {
     pub fn new() -> Self {
-        I2c { c: 0, s: 0, dlen: 0, a: 0, div: 0x5dc, del: 0x0030_0030, clkt: 0x40, rx: VecDeque::new(), wr: None, bme280: Bme280::new(), bme280_present: true, devices: Vec::new() }
+        I2c { c: 0, s: 0, dlen: 0, a: 0, div: 0x5dc, del: 0x0030_0030, clkt: 0x40, rx: VecDeque::new(), wr: None, bme280: Bme280::new(), bme280_present: true, devices: Vec::new(), host: BTreeMap::new(), writes: Vec::new() }
     }
 
     /// A bus with only `devices` on it (no BME280).
@@ -56,10 +61,22 @@ impl I2c {
         I2c { bme280_present: false, devices, ..Self::new() }
     }
 
+    /// Install or replace a generic reply device. Reads return these bytes
+    /// from the current pointer; writes set the pointer and are captured.
+    pub fn host_reply(&mut self, addr: u8, bytes: &[u8]) {
+        self.host.insert(addr & 0x7f, HostI2c { addr: addr & 0x7f, regs: bytes.to_vec(), ptr: 0 });
+    }
+
+    /// Drain captured guest writes as (address, bytes) pairs.
+    pub fn take_writes(&mut self) -> Vec<(u8, Vec<u8>)> { std::mem::take(&mut self.writes) }
+
     fn device(&mut self) -> Option<&mut dyn I2cDevice> {
         let a = (self.a & 0x7f) as u8;
         if self.bme280_present && self.bme280.address() == a { return Some(&mut self.bme280); }
-        match self.devices.iter_mut().find(|d| d.address() == a) { Some(d) => Some(d.as_mut()), None => None }
+        match self.devices.iter_mut().find(|d| d.address() == a) {
+            Some(d) => Some(d.as_mut()),
+            None => self.host.get_mut(&a).map(|d| d as &mut dyn I2cDevice),
+        }
     }
 
     fn status(&self) -> u32 {
@@ -131,9 +148,58 @@ impl I2c {
 
     fn finish_write(&mut self) {
         if let Some(w) = self.wr.take() {
+            let addr = (self.a & 0x7f) as u8;
             if let Some(d) = self.device() { d.write(&w); }
+            self.writes.push((addr, w));
+            if self.writes.len() > 4096 { self.writes.drain(..2048); }
             self.s |= S_DONE;
         }
+    }
+
+    /// Snapshot state (the boards without an I2C device list in their snapshot
+    /// layout call this; the Pi 4's layout does not include the BSC, so this is
+    /// new state, not a layout change there). `devices` (host-installed trait
+    /// objects) cannot be serialised: the caller must refuse a snapshot while
+    /// any are installed, and a load refuses one that carries any. The
+    /// host-reply map and the BME280 do serialise. `writes` is a host-side log
+    /// the host drains, not guest state, so it is not saved (as with the GPIO
+    /// event log).
+    pub fn save_state(&self, w: &mut emu_core::snap::W) {
+        w.tag("bsc-v1");
+        for v in [self.c, self.s, self.dlen, self.a, self.div, self.del, self.clkt] { w.u32(v); }
+        w.bytes(&self.rx.iter().copied().collect::<Vec<u8>>());
+        w.bool(self.wr.is_some()); w.bytes(self.wr.as_deref().unwrap_or(&[]));
+        w.bool(self.bme280_present);
+        w.u64(self.bme280.temp_c.to_bits()); w.u64(self.bme280.pressure_pa.to_bits()); w.u64(self.bme280.humidity.to_bits());
+        w.bytes(&self.bme280.regs); w.u8(self.bme280.ptr);
+        w.u64(self.host.len() as u64);
+        for (&addr, d) in &self.host { w.u8(addr); w.bytes(&d.regs); w.u64(d.ptr as u64); }
+        w.u64(self.devices.len() as u64);
+    }
+
+    pub fn load_state(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
+        r.tag("bsc-v1")?;
+        for v in [&mut self.c, &mut self.s, &mut self.dlen, &mut self.a, &mut self.div, &mut self.del, &mut self.clkt] { *v = r.u32()?; }
+        self.rx = r.bytes()?.iter().copied().collect();
+        let has_wr = r.bool()?; let wr = r.bytes()?.to_vec();
+        self.wr = has_wr.then_some(wr);
+        self.bme280_present = r.bool()?;
+        self.bme280.temp_c = f64::from_bits(r.u64()?);
+        self.bme280.pressure_pa = f64::from_bits(r.u64()?);
+        self.bme280.humidity = f64::from_bits(r.u64()?);
+        let regs = r.bytes()?;
+        if regs.len() != self.bme280.regs.len() { return Err(emu_core::snap::SnapError("a BME280 with another register file".into())); }
+        self.bme280.regs.copy_from_slice(regs);
+        self.bme280.ptr = r.u8()?;
+        self.host.clear();
+        for _ in 0..r.u64()? {
+            let addr = r.u8()?; let regs = r.bytes()?.to_vec(); let ptr = r.u64()? as usize;
+            self.host.insert(addr, HostI2c { addr, regs, ptr });
+        }
+        if r.u64()? != 0 || !self.devices.is_empty() {
+            return Err(emu_core::snap::SnapError("host-installed I2C devices are not in this snapshot format".into()));
+        }
+        Ok(())
     }
 }
 
@@ -225,6 +291,11 @@ impl Bme280 {
     }
 
     /// Refresh the data registers from the physical values.
+    /// Setpoints outside the pressable range saturate at the ADC
+    /// boundary (`invert` clamps to [0, 2^20)): e.g. a pressure above
+    /// `press(0)` (~172.2 kPa at 21.5 degC) reads back as press(0).
+    /// The `set_sensor` API takes hPa, so passing Pa (101325) there
+    /// saturates exactly this way — see the unit tests.
     fn convert(&mut self) {
         let adc_t = Self::invert((self.temp_c * 100.0).round() as i64, true, Self::temp);
         let tf = Self::t_fine(adc_t);
@@ -261,6 +332,36 @@ impl I2cDevice for Bme280 {
     }
 }
 
+// ------------------------------------------------------------- generic host I2C device
+
+/// A minimal register-file device: the first byte of a guest write selects the
+/// pointer; later bytes are data. Reads stream `regs` from the pointer, which
+/// is enough for SSD1306 (control byte), DS1307 (register address) and the
+/// BMP180-style register protocols without modelling each chip's semantics.
+pub struct HostI2c {
+    addr: u8,
+    regs: Vec<u8>,
+    ptr: usize,
+}
+
+impl I2cDevice for HostI2c {
+    fn address(&self) -> u8 { self.addr }
+    fn write(&mut self, data: &[u8]) {
+        let Some((&reg, rest)) = data.split_first() else { return };
+        self.ptr = reg as usize % self.regs.len().max(1);
+        for &b in rest {
+            if self.ptr < self.regs.len() { self.regs[self.ptr] = b; }
+            self.ptr = (self.ptr + 1) % self.regs.len().max(1);
+        }
+    }
+    fn read(&mut self, out: &mut [u8]) {
+        for b in out.iter_mut() {
+            *b = self.regs.get(self.ptr).copied().unwrap_or(0);
+            self.ptr = (self.ptr + 1) % self.regs.len().max(1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +390,67 @@ mod tests {
             (var.clamp(0, 419430400) >> 12) as u32
         };
         for adc in [20000, 30000, 40000] { assert_eq!(Bme280::hum(adc, tf) as u32, linux_hum(adc as i32, tf as i32)); }
+    }
+
+    /// Linux `bmp280_compensate_press` (drivers/iio/pressure/
+    /// bmp280-core.c, s64 version) transcribed independently of the
+    /// model's `press`, returning Pa in Q24.8 like the kernel.
+    fn linux_press(adc_p: i64, t_fine: i64) -> i64 {
+        let mut var1 = t_fine - 128_000;
+        let mut var2 = var1 * var1 * P[5];
+        var2 += (var1 * P[4]) << 17;
+        var2 += P[3] << 35;
+        var1 = ((var1 * var1 * P[2]) >> 8) + ((var1 * P[1]) << 12);
+        var1 = ((((1i64) << 47) + var1) * P[0]) >> 33;
+        if var1 == 0 { return 0; }
+        let mut p = ((((1048576 - adc_p) << 31) - var2) * 3125) / var1;
+        var1 = (P[8] * (p >> 13) * (p >> 13)) >> 25;
+        var2 = (P[7] * p) >> 19;
+        p = ((p + var1 + var2) >> 8) + (P[6] << 4);
+        p
+    }
+
+    fn read_raw(b: &mut Bme280) -> (i64, i64, i64) {
+        // through the I2cDevice register interface, as the guest driver does
+        b.write(&[0xf7]);
+        let mut d = [0u8; 8];
+        b.read(&mut d);
+        let raw20 = |h: u8, m: u8, l: u8| ((h as i64) << 12) | ((m as i64) << 4) | (l as i64 >> 4);
+        (raw20(d[0], d[1], d[2]), raw20(d[3], d[4], d[5]), ((d[6] as i64) << 8) | d[7] as i64)
+    }
+
+    #[test]
+    fn bme280_linux_driver_round_trip() {
+        // `set_sensor("pressure", v)` takes hPa and stores Pa = v*100
+        // (bcm2711::Machine::set_sensor); replicate that here.
+        for (temp_c, hpa, rh) in [(21.5, 1013.25, 45.0), (30.5, 990.0, 70.0), (23.25, 987.0, 61.0)] {
+            let mut b = Bme280::new();
+            b.temp_c = temp_c; b.pressure_pa = hpa * 100.0; b.humidity = rh;
+            let (adc_p, adc_t, adc_h) = read_raw(&mut b);
+            let tf = Bme280::t_fine(adc_t);
+            // the guest (Linux bmp280) compensation of the raw registers
+            let pa = linux_press(adc_p, tf) as f64 / 256.0;
+            assert!((pa - hpa * 100.0).abs() < 2.0, "temp={temp_c} hPa={hpa}: linux readback {pa} Pa");
+            assert!(((Bme280::temp(adc_t) as f64 / 100.0) - temp_c).abs() < 0.02);
+            assert!(((Bme280::hum(adc_h, tf) as f64 / 1024.0) - rh).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn bme280_unreachable_pressure_saturates_at_adc_zero() {
+        // Regression for the observed "172.216" integration readback:
+        // passing Pa (101325) to the hPa set_sensor API stores
+        // 10_132_500 Pa, above the maximum pressable value, so the
+        // inverted ADC saturates at 0 and the Linux compensation of
+        // adc_p=0 at 21.5 degC is 172216 Pa approx — a plausible
+        // looking but saturated value, not a scaling bug. With the
+        // hPa contract honoured (1013.25) the round trip is exact
+        // (previous test).
+        let mut b = Bme280::new();
+        b.temp_c = 21.5; b.pressure_pa = 101_325.0 * 100.0; b.humidity = 48.209;
+        let (adc_p, adc_t, _) = read_raw(&mut b);
+        assert_eq!(adc_p, 0);
+        let pa = linux_press(adc_p, Bme280::t_fine(adc_t)) as f64 / 256.0;
+        assert!((172_000.0..172_500.0).contains(&pa), "saturated readback {pa} Pa");
     }
 }

@@ -56,6 +56,29 @@ impl SerialBoard for Machine {
     fn capture_audio(&mut self) -> bool { self.soc.capture_audio = true; true }
     fn take_audio(&mut self) -> (u32, Vec<i16>) { (self.soc.audio_rate, std::mem::take(&mut self.soc.audio)) }
     fn set_hdmi_connected(&mut self, on: bool) -> bool { if self.soc.vc4.is_none() { return false; } Machine::set_hdmi_connected(self, on); true }
+    fn pump_gateway(&mut self) {
+        let mut guard = gw_bridge().lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(b) => {
+                let dead = match self.soc.net.as_mut() { Some(n) => b.pump(n), None => false };
+                if dead {
+                    eprintln!("\r[gateway] connection lost: guest network is down (emulator continues)\r");
+                    if let Some(n) = self.soc.net.as_mut() { n.bridge = false; n.external = false; n.egress.clear(); }
+                }
+            }
+            None => {
+                // No live bridge (never connected, or gateway unreachable
+                // at boot): keep the guest on the isolated local network.
+                if let Some(n) = self.soc.net.as_mut() { if n.bridge { n.bridge = false; n.external = false; } }
+            }
+        }
+    }
+}
+
+/// The `--net gateway` bridge for this process (one Pi 3 guest per run).
+fn gw_bridge() -> &'static std::sync::Mutex<Option<crate::gateway_bridge::GatewayBridge>> {
+    static GW: std::sync::OnceLock<std::sync::Mutex<Option<crate::gateway_bridge::GatewayBridge>>> = std::sync::OnceLock::new();
+    GW.get_or_init(|| std::sync::Mutex::new(None))
 }
 
 impl Screen for Machine {
@@ -100,13 +123,24 @@ fn execute(args: &[String]) -> Result<(), String> {
     // the Pi 3's flags (no value), then the valued options
     const FLAGS: [&str; 3] = ["--no-bluetooth", "--trace-wifi", "--trace-sdio"];
     let valued: Vec<String> = args.iter().filter(|a| !FLAGS.contains(&a.as_str())).cloned().collect();
-    serial_board::validate_options(&valued, &["--sd", "--smp", "--model", "--threads", "--seed", "--screenshot", "--vnc", "--restore", "--snapshot", "--net", "--hostfwd",
+    serial_board::validate_options(&valued, &["--sd", "--smp", "--model", "--threads", "--seed", "--screenshot", "--vnc", "--restore", "--snapshot", "--net", "--gateway-url", "--hostfwd",
                                               "--display", "--hdmi-mode", "--audio-out"])?;
     let model = arg(args, "--model").map_or(Ok(Model::B3Plus), Model::parse)?;
     // the Ethernet (3B+: LAN7800, 3B: LAN9500) on the virtual network: nat (default), local
-    // (DHCP and DNS only), none
+    // (DHCP and DNS only), none, or gateway[:ws://…] (the OpenHW gateway
+    // bridge, as on Pi 4; needs an Ethernet model — 3A+/Zero 2 W have none)
     let net = arg(args, "--net").unwrap_or("nat");
-    if !["nat", "local", "none"].contains(&net) { return Err("--net nat|local|none".into()); }
+    let gateway_url: Option<String> = if net == "gateway" || net.starts_with("gateway:") || net.starts_with("gateway=") {
+        if matches!(model, Model::A3Plus | Model::Zero2W) {
+            return Err("--net gateway needs a Pi 3B/3B+ (this model has no Ethernet)".into());
+        }
+        let inline = net.strip_prefix("gateway:").or_else(|| net.strip_prefix("gateway=")).filter(|s| s.starts_with("ws://"));
+        Some(inline.map(str::to_string)
+            .or_else(|| arg(args, "--gateway-url").map(str::to_string))
+            .or_else(|| std::env::var("SBC_GW_URL").ok())
+            .unwrap_or_else(|| "ws://127.0.0.1:5030/api/network-gateway".to_string()))
+    } else { None };
+    if gateway_url.is_none() && !["nat", "local", "none"].contains(&net) { return Err("--net nat|local|none|gateway".into()); }
     let forwards = host_forwards(args)?;
     if !forwards.is_empty() && net != "nat" { return Err("--hostfwd needs --net nat".into()); }
     let trace_net = std::env::var_os("SBC_NET_LOG").is_some();
@@ -169,7 +203,10 @@ fn execute(args: &[String]) -> Result<(), String> {
         // SBC_SD_TRACE=1: the SD host's commands and data on stderr; SBC_USB_TRACE=1: USB transfers
         m.soc.sd.trace = std::env::var("SBC_SD_TRACE").is_ok_and(|v| v == "1");
         m.soc.usb.trace = std::env::var("SBC_USB_TRACE").is_ok_and(|v| v == "1");
-        if net != "none" { m.connect_network(net == "nat", trace_net); }
+        if net != "none" { m.connect_network(net == "nat" && gateway_url.is_none(), trace_net); }
+        if gateway_url.is_some() {
+            if let Some(n) = m.soc.net.as_mut() { n.external = true; n.bridge = true; }
+        }
         // the CYW43455's Bluetooth on UART0 (3B+, 3A+), unless --no-bluetooth; its Wi-Fi traces
         if !args.iter().any(|a| a == "--no-bluetooth") { m.enable_bluetooth(); }
         m.trace_wifi(args.iter().any(|a| a == "--trace-wifi"), args.iter().any(|a| a == "--trace-sdio"));
@@ -203,5 +240,17 @@ fn execute(args: &[String]) -> Result<(), String> {
         boot::boot_linux(&mut m, &k, i.as_deref(), &c, display)?;
         Ok(m)
     };
+    // Gateway bridge (before the first machine runs): unreachable gateway
+    // = logged, non-fatal "no network" (pump_gateway keeps the guest on
+    // the isolated local network), exactly as on Pi 4.
+    if let Some(url) = &gateway_url {
+        match crate::gateway_bridge::GatewayBridge::connect(url) {
+            Ok(b) => {
+                eprintln!("[gateway] bridged to {url}?sessionId={} (remote DHCP/DNS/NAT)", b.session_id);
+                *gw_bridge().lock().unwrap_or_else(|e| e.into_inner()) = Some(b);
+            }
+            Err(e) => eprintln!("[gateway] unavailable ({e}): guest network stays isolated, emulator continues"),
+        }
+    }
     serial_board::run(config, make_machine)
 }

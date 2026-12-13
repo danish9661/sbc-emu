@@ -1,0 +1,24 @@
+# Pi 5 NAT64 ICMP echo + TCP fetch via WKP (round 7, worker P).
+# Same guest bytes as scripts/pi5v6-slaac.txt. ping6 to
+# 64:ff9b::101:101 (1.1.1.1) must get both echoes. TCP leg: direct
+# TLS to the DNS64-synthesized WKP address of the A-only
+# api.github.com with SNI api.github.com — unambiguous NAT64 TCP
+# (no v4 fallback). The IP can rotate; if the synth address differs,
+# the DONE3 DNS64 line shows the current one and this leg must be
+# re-pointed at it. Request bytes use printf '%b' + octal CRLF (a
+# literal \n in a serial line is turned into CR by the script
+# runner's unescape, cli/src/script.rs). `{ cat req; sleep 5; } |`
+# keeps s_client's stdin open after the request so the response is
+# read before it exits on EOF.
+wait-serial SBCNET_READY
+sleep 3
+serial cat /tmp/lease; cat /proc/net/if_inet6; echo DONE1-$((6*7))\n
+wait-serial DONE1-42
+sleep 8
+serial ping6 -c 2 -W 3 64:ff9b::101:101; echo P6NAT_RC=$?; echo DONE2-$((6*7))\n
+wait-serial DONE2-42
+serial cp /etc/resolv.conf /tmp/resolv.v4; echo nameserver fd00:10::1 > /etc/resolv.conf; nslookup api.github.com; echo NS6_RC=$?; echo DONE3-$((6*7))\n
+wait-serial DONE3-42
+serial printf '%b' 'GET / HTTP/1.0\015\012Host: api.github.com\015\012User-Agent: pi5v6-cell\015\012Connection: close\015\012\015\012' > /tmp/req; { cat /tmp/req; sleep 5; } | /usr/bin/openssl s_client -connect '[64:ff9b::14cf:4955]:443' -servername api.github.com -verify_return_error > /tmp/nat64body 2>/tmp/nat64err; echo NAT64TCP_RC=$?; grep -E 'Verify return code' /tmp/nat64body /tmp/nat64err; grep -m1 'HTTP/1' /tmp/nat64body; wc -c /tmp/nat64body; echo DONE4-$((6*7))\n
+wait-serial DONE4-42
+quit

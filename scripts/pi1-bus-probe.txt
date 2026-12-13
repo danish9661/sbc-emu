@@ -1,0 +1,17 @@
+# Pi 1 (BCM2835) bus probe: devices exposed by DT + kernel, busybox applet
+# inventory for i2c/spi tools, and the sdhost/USB probe lines. Boot:
+#   sbc-emu run --board pi1b --model zerow --kernel cache/pi1/kernel.img \
+#     --initrd cache/pi1/pi1-initramfs.cpio --net none \
+#     --script scripts/pi1-bus-probe.txt --timeout 600
+wait-serial busybox shell
+serial echo PROBE_START; ls /dev; echo DEV_END\r
+wait-serial DEV_END
+serial ls /sys/bus/i2c/devices /sys/bus/spi/devices 2>&1; echo BUSDEV_END\r
+wait-serial BUSDEV_END
+serial busybox --list | grep -i -E 'i2c|spi|devmem'; echo APPLETS_END\r
+wait-serial APPLETS_END
+serial dmesg | grep -i -E 'sdhost|mmc|dwc2|usb|i2c|bsc|spi' ; echo DMESG_END\r
+wait-serial DMESG_END
+serial echo $(cat /proc/device-tree/model) $(uname -m) PROBE_OK_42\r
+wait-serial PROBE_OK_42
+quit

@@ -3,7 +3,8 @@
 //! `kernel_2712.img`, `initramfs_2712`, `bcm2712-rpi-5-b.dtb`) or a kernel and the board's
 //! device tree given directly (`--kernel Image --dtb bcm2712-rpi-5-b.dtb [--initrd FILE]`).
 //! The RP1 behind `pcie2`: its Ethernet on sbc-net's virtual network (`--net nat|local|none`,
-//! `--hostfwd`) or a lock-step kernel's port `eth0` (`--net lockstep`, docs/lockstep.md), its
+//! `--hostfwd`), bridged raw to the OpenHW gateway (`--net gateway[:ws://…]`, `--gateway-url`,
+//! as on Pi 4/Pi 3), or a lock-step kernel's port `eth0` (`--net lockstep`, docs/lockstep.md), its
 //! USB hosts with the emulated keyboard and tablet (and a USB stick with `--usb-drive IMAGE`:
 //! copy-on-write, the image file is never written), its GPIO lines (the script's
 //! `gpio GPIOn 1|0|float`).
@@ -13,7 +14,7 @@
 //! logged, the `button` script command), the PCM2900C USB audio codec in place of the tablet
 //! (`--audio-in`, `--audio-out`), and optionally a USB webcam in place of the keyboard
 //! (`--camera`, `--camera-source`).
-use crate::{arg, serial_board::{self, GpioChange, GpioEvent, RunConfig, SerialBoard}};
+use crate::{arg, serial_board::{self, GpioChange, GpioEvent, RunConfig, SerialBoard}, vnc::Screen};
 use bcm2712::{asimov_head::Change, boot, Machine};
 use sbc_machine::Machine as HostMachine;
 use std::process::ExitCode;
@@ -45,6 +46,9 @@ impl SerialBoard for Machine {
             let pages: Vec<String> = rp1.unknown.iter().map(|p| format!("{p:#x}")).collect();
             eprintln!("[{tag}] RP1 blocks not modelled that were accessed (BAR1 offsets): {}", pages.join(" "));
         }
+        if let Some((w, h)) = self.soc.shown_size() {
+            eprintln!("[{tag}] display: firmware framebuffer {w}x{h} (simplefb; no HDMI/KMS pipeline)");
+        }
         if !self.soc.mbox.unknown.is_empty() {
             let tags: Vec<String> = self.soc.mbox.unknown.iter().map(|t| format!("{t:#x}")).collect();
             eprintln!("[{tag}] firmware property tags answered as unknown: {}", tags.join(" "));
@@ -69,6 +73,7 @@ impl SerialBoard for Machine {
     /// `--audio-out`: what the guest plays on the USB sound card (the PCM2900C).
     fn capture_audio(&mut self) -> bool { self.usb_audio().map(|a| a.keep_output = true).is_some() }
     fn take_audio(&mut self) -> (u32, Vec<i16>) { self.usb_audio().map(|a| a.take_output()).unwrap_or_default() }
+    fn screen(&mut self) -> Option<&mut dyn Screen> { Some(self) }
     fn save(&self) -> Result<Vec<u8>, String> { Machine::save(self) }
     fn restore(&mut self, file: &[u8]) -> Result<(), String> { Machine::restore(self, file) }
     /// `--net lockstep`: the RP1's Ethernet port as `eth0`.
@@ -99,6 +104,42 @@ impl SerialBoard for Machine {
     }
     fn set_horizon(&mut self, t: u64) { self.horizon = t; }
     fn next_wake(&mut self) -> Option<u64> { Machine::next_wake(self) }
+    fn pump_gateway(&mut self) {
+        let mut guard = gw_bridge().lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(b) => {
+                let dead = match self.soc.net.as_mut() { Some(n) => b.pump(n), None => false };
+                if dead {
+                    eprintln!("\r[gateway] connection lost: guest network is down (emulator continues)\r");
+                    if let Some(n) = self.soc.net.as_mut() { n.bridge = false; n.external = false; n.egress.clear(); }
+                }
+            }
+            None => {
+                // No live bridge (never connected, or gateway unreachable
+                // at boot): keep the guest on the isolated local network.
+                if let Some(n) = self.soc.net.as_mut() { if n.bridge { n.bridge = false; n.external = false; } }
+            }
+        }
+    }
+}
+
+/// The firmware framebuffer (`simple-framebuffer` in Linux): what the guest's fbcon
+/// shows, and the RP1's USB keyboard/tablet for `--shell fb`-style input. There is no
+/// HDMI/KMS pipeline behind it.
+impl Screen for Machine {
+    fn shown_size(&self) -> Option<(u32, u32)> { self.soc.shown_size() }
+    fn display_size(&self) -> (u32, u32) { self.soc.display_size() }
+    fn render(&self, out: &mut Vec<u8>) -> Option<(u32, u32)> { self.soc.render(out) }
+    fn name(&self) -> &'static str { "sbc-emu: Raspberry Pi 5" }
+    fn key(&mut self, usage: u8, down: bool) { self.soc.pcie.rp1.usb[0].devs.kbd.key(usage, down); self.soc.dirty = true; }
+    fn type_byte(&mut self, b: u8) { self.soc.pcie.rp1.usb[0].devs.kbd.type_byte(b); self.soc.dirty = true; }
+    fn pointer(&mut self, buttons: u8, x: u16, y: u16, wheel: i8) { self.soc.pcie.rp1.usb[0].devs.tablet.pointer(buttons, x, y, wheel); self.soc.dirty = true; }
+}
+
+/// The `--net gateway` bridge for this process (one Pi 5 guest per run).
+fn gw_bridge() -> &'static std::sync::Mutex<Option<crate::gateway_bridge::GatewayBridge>> {
+    static GW: std::sync::OnceLock<std::sync::Mutex<Option<crate::gateway_bridge::GatewayBridge>>> = std::sync::OnceLock::new();
+    GW.get_or_init(|| std::sync::Mutex::new(None))
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
@@ -126,7 +167,7 @@ const HEAD: &str = "asimov-head";
 
 fn execute(args: &[String], head: bool) -> Result<(), String> {
     let tag = if head { HEAD } else { "pi5" };
-    let common = ["--sd", "--dtb", "--threads", "--seed", "--restore", "--snapshot", "--net", "--hostfwd", "--usb-drive"];
+    let common = ["--sd", "--dtb", "--threads", "--seed", "--restore", "--snapshot", "--net", "--gateway-url", "--hostfwd", "--usb-drive", "--screenshot", "--vnc"];
     if head {
         // (--camera takes no value)
         let valued: Vec<String> = args.iter().filter(|a| *a != "--camera").cloned().collect();
@@ -143,11 +184,19 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
     let audio_in = if head { arg(args, "--audio-in").map(crate::wav::read).transpose()? } else { None };
     let camera_source = if head { arg(args, "--camera-source") } else { None };
     let camera = head && args.iter().any(|a| a == "--camera");
-    // the RP1's Ethernet on the virtual network: nat (default), local (gateway, DHCP and DNS
-    // only) or none, or lockstep (a lock-step kernel's eth0); --hostfwd relays host TCP ports
-    // into the guest (with nat)
+    // the RP1's Ethernet on the virtual network: nat (default), local (the virtual network's own
+    // gateway, DHCP and DNS only) or none, gateway[:ws://…] (bridged raw to the OpenHW gateway,
+    // as on Pi 4/Pi 3), or lockstep (a lock-step kernel's eth0; mutually exclusive with gateway:
+    // --net takes one value); --hostfwd relays host TCP ports into the guest (with nat)
     let net = arg(args, "--net").unwrap_or("nat");
-    if !["nat", "local", "none", "lockstep"].contains(&net) { return Err(format!("--net {net}: nat, local, none or lockstep")); }
+    let gateway_url: Option<String> = if net == "gateway" || net.starts_with("gateway:") || net.starts_with("gateway=") {
+        let inline = net.strip_prefix("gateway:").or_else(|| net.strip_prefix("gateway=")).filter(|s| s.starts_with("ws://"));
+        Some(inline.map(str::to_string)
+            .or_else(|| arg(args, "--gateway-url").map(str::to_string))
+            .or_else(|| std::env::var("SBC_GW_URL").ok())
+            .unwrap_or_else(|| "ws://127.0.0.1:5030/api/network-gateway".to_string()))
+    } else { None };
+    if gateway_url.is_none() && !["nat", "local", "none", "lockstep"].contains(&net) { return Err(format!("--net {net}: nat, local, none, gateway or lockstep")); }
     let mut specs = Vec::new();
     for (i, a) in args.iter().enumerate() {
         if a != "--hostfwd" { continue; }
@@ -180,6 +229,8 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
     if kernel.is_none() && arg(args, "--sd").is_none() { return Err("--kernel Image --dtb bcm2712-rpi-5-b.dtb, or --sd IMAGE, is required".into()); }
     if kernel.is_some() && dtb.is_none() { return Err("--kernel needs --dtb (the board's bcm2712-rpi-5-b.dtb, from the image's boot partition)".into()); }
     let no_jit = args.iter().any(|a| a == "--no-jit") || std::env::var("SBC_JIT").is_ok_and(|v| v == "0");
+    // the firmware framebuffer (simplefb) unless --no-display: no node, all the RAM to Linux
+    let display = !args.iter().any(|a| a == "--no-display");
     // the card survives guest reboots (one disk shared by the successive machines)
     let persist = args.iter().any(|a| a == "--sd-persist");
     let disk = arg(args, "--sd")
@@ -229,6 +280,10 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
             "none" => {}
             // the RP1's port is a lock-step kernel's eth0 (docs/lockstep.md)
             "lockstep" => m.connect_wire(),
+            _ if gateway_url.is_some() => {
+                m.connect_network(false, trace_net);
+                if let Some(n) = m.soc.net.as_mut() { n.external = true; n.bridge = true; }
+            }
             _ => m.connect_network(net == "nat", trace_net),
         }
         for (listener, guest) in forwards.for_machine()? { m.forward_tcp(listener, guest)?; }
@@ -242,9 +297,10 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
             eprintln!(
                 "[{tag}] {} (BCM2712, revision {:x}): {smp} Cortex-A76 core(s) ({}, {}), {} MiB RAM, GIC-400, generic timer at 54 MHz, \
                  debug UART (PL011, ttyAMA10), mailbox, SD card on the SDHCI{}, RNG200, thermal sensor, watchdog; \
-                 PCIe to the RP1: Ethernet ({}), USB ({usb}), GPIO; no RP1 I2C/SPI/UARTs, Wi-Fi, Bluetooth or display yet",
+                 PCIe to the RP1: Ethernet ({}), USB ({usb}), GPIO{}; no RP1 I2C/SPI/UARTs, Wi-Fi or Bluetooth yet",
                 bcm2712::MODEL, m.revision, crate::cpu_backend(jit), if multi { "a host thread each" } else { "one host thread" }, ram >> 20,
                 if disk.is_some() { "" } else { " (no card)" }, match net { "none" => "no network".to_string(), "lockstep" => "eth0 of the lock-step kernel".to_string(), _ => format!("--net {net}") },
+                if display { ", firmware framebuffer (simplefb 1024x768; no HDMI/KMS pipeline)" } else { "" },
             );
             if head {
                 eprintln!("[{tag}] the Asimov 1 head: the HAT's button (GPIO4, `button press|release`), LED (GPIO17) and buzzer (GPIO27) on the RP1's GPIO; \
@@ -252,11 +308,23 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
             }
             for (host, guest) in forwards.specs() { eprintln!("[{tag}] forwarding {host} -> guest port {guest}"); }
         }
-        let missing = boot::boot_linux(&mut m, &k, &d, i.as_deref(), &c)?;
+        let missing = boot::boot_linux(&mut m, &k, &d, i.as_deref(), &c, display)?;
         if !announced.replace(true) && !missing.is_empty() {
             eprintln!("[{tag}] this device tree lacks nodes the stock one has (left as they are): {}", missing.join(" "));
         }
         Ok(m)
     };
+    // Gateway bridge (before the first machine runs): unreachable gateway
+    // = logged, non-fatal "no network" (pump_gateway keeps the guest on
+    // the isolated local network), exactly as on Pi 4/Pi 3.
+    if let Some(url) = &gateway_url {
+        match crate::gateway_bridge::GatewayBridge::connect(url) {
+            Ok(b) => {
+                eprintln!("[gateway] bridged to {url}?sessionId={} (remote DHCP/DNS/NAT)", b.session_id);
+                *gw_bridge().lock().unwrap_or_else(|e| e.into_inner()) = Some(b);
+            }
+            Err(e) => eprintln!("[gateway] unavailable ({e}): guest network stays isolated, emulator continues"),
+        }
+    }
     serial_board::run(config, make_machine)
 }

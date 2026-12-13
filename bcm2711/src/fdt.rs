@@ -311,6 +311,14 @@ pub fn pi4b(b: &BootInfo) -> Vec<u8> {
     f.cells("spi-max-frequency", &[1_000_000]);
     f.cells("vref-supply", &[vref]);
     f.end();
+    // CE1 host bridge: a spidev node so Linux exposes /dev/spidev0.1 to a
+    // userspace helper. The emulator captures bytes on either CE and cycles
+    // host-installed reply bytes on CE1.
+    f.begin("spidev@1");
+    f.str("compatible", "spidev");
+    f.cells("reg", &[1]);
+    f.cells("spi-max-frequency", &[1_000_000]);
+    f.end();
     f.end();
 
     f.begin("i2c@fe804000");
@@ -355,7 +363,7 @@ pub fn pi4b(b: &BootInfo) -> Vec<u8> {
     f.cells("phy-handle", &[phy1]);
     f.str("phy-mode", "rgmii-rxid");
     // locally administered address (the firmware would copy the board's OTP MAC here)
-    f.prop("local-mac-address", &[0x02, 0x5b, 0xc0, 0x00, 0x00, 0x01]);
+    f.prop("local-mac-address", &crate::eth_mac());
     f.str("status", "okay");
     f.begin("mdio@e14");
     f.str("compatible", "brcm,genet-mdio-v5");

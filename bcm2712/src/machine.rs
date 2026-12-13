@@ -17,7 +17,9 @@
 //! Ethernet is connected to sbc-net's virtual network (`connect_network`), its USB hosts carry
 //! the emulated keyboard and tablet, its GPIO lines can be driven from outside (`set_gpio`).
 //! Only what `crate::fdt` leaves enabled in the stock tree is modelled; the rest of the
-//! peripheral window reads as zero and is logged once.
+//! peripheral window reads as zero and is logged once. The display is the firmware's
+//! framebuffer in the top `FB_MEM` of RAM, handed to Linux as a `simple-framebuffer` (the
+//! HDMI/KMS pipeline stays off, as in `crate::fdt`'s `UNMODELLED`).
 use crate::pcie::{self, mip::Mip, Pcie};
 use crate::periph::{BrcmstbGpio, Regs, Thermal};
 use arm_a64::{Cpu, CpuProfile};
@@ -66,6 +68,17 @@ const SPI_SDIO1: usize = 32 + 0x111;
 /// the interrupt IDs of the BCM2712's GIC-400: the tree's highest SPI is 0x114 (ID 308), so
 /// 320 (the next multiple of 32; the chip's own GICD_TYPER value is not documented)
 pub const GIC_LINES: usize = 320;
+/// The firmware framebuffer's slot: the top 16 MiB of RAM, carved out of the RAM Linux is
+/// given (as the Pi 4's firmware carve-out) and described to Linux as a `simple-framebuffer`
+/// (`crate::fdt`, `crate::boot`). There is no HDMI/KMS pipeline behind it: the stock tree's
+/// display nodes stay disabled, so the kernel's simplefb/fbcon console is the display. The
+/// mailbox's framebuffer state lives in the same slot, so `--screenshot`, VNC and the wasm
+/// `sbc_fb_render` read what simplefb writes.
+pub const FB_MEM: u64 = 16 << 20;
+pub const FB_WIDTH: u32 = 1024;
+pub const FB_HEIGHT: u32 = 768;
+/// Where the firmware framebuffer sits in `ram` bytes of RAM.
+pub fn fb_base(ram: u64) -> u64 { ram.saturating_sub(FB_MEM) }
 /// lines of the always-on GPIO bank (`gpio-line-names` of `gio_aon`)
 pub const AON_SD_IOVDD_SEL: usize = 3;
 pub const AON_SD_PWR_ON: usize = 4;
@@ -257,6 +270,19 @@ impl Soc {
         [self.pm.next_event(), self.systimer.next_event(), net, rp1.usb[0].next_event(), rp1.usb[1].next_event(), tone].into_iter().flatten().min()
     }
 
+    /// The size of what the display shows now (None while it is off: no framebuffer was
+    /// allocated by the firmware boot, as with `--no-display`).
+    pub fn shown_size(&self) -> Option<(u32, u32)> {
+        self.mbox.fb.allocated.then(|| self.mbox.fb_size())
+    }
+
+    pub fn display_size(&self) -> (u32, u32) { self.mbox.fb_size() }
+
+    /// What the display shows, as RGBA: the firmware framebuffer simplefb writes.
+    pub fn render(&self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        self.mbox.render(&self.ram, out)
+    }
+
     fn note(&mut self, a: u64) {
         let page = a & !0xfff;
         if !self.unknown.contains(&page) {
@@ -370,8 +396,10 @@ impl Machine {
     /// tests) and `ncpu` Cortex-A76 cores (the board has 4); only core 0 starts.
     pub fn new(ram: usize, ncpu: usize) -> Self {
         let ncpu = ncpu.clamp(1, 4);
-        // no framebuffer: the firmware's is not modelled (the tree's `fb` node is off)
-        let mut mbox = Mailbox::new(0, 0, 1024, 768);
+        // the firmware framebuffer's slot at the top of RAM (`FB_MEM` above); the boot
+        // allocates it (`firmware_alloc`) unless the display is off (`--no-display`)
+        let fb_base = fb_base(ram as u64);
+        let mut mbox = Mailbox::new(fb_base, (ram as u64).saturating_sub(fb_base), FB_WIDTH, FB_HEIGHT);
         let revision = crate::revision(ram as u64);
         mbox.revision = revision;
         // the firmware clocks Linux may ask for: the ARM cores (one operating point, the

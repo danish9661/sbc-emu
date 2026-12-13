@@ -1,0 +1,32 @@
+# Pi 1 (BCM2835) sdhost media cells: the guest kernel enumerates the
+# --sd card on the sdhost controller (PIO path, no DMA channel
+# modelled), partitions it, mounts the FAT partition and reads the
+# marker (plus the modules cpio staged on the card by
+# scripts/pi1-sd-fixture.sh). Boot stays direct kernel+initrd;
+# scripts/pi1-modules.txt is the no-card regression for the same
+# initramfs.
+#   sbc-emu run --board pi1b --model zerow --kernel cache/pi1/kernel.img \
+#     --initrd cache/pi1/pi1-initramfs-modules.cpio \
+#     --sd cache/pi1/pi1-sd.img --net none \
+#     --script scripts/pi1-sd.txt --timeout 600
+# Writes below land in the emulator's copy-on-write overlay (host image
+# unchanged) or, with --sd-persist added, go straight to the image file
+# (verified host-side with sha256sum + mdir ::GUEST.TXT).
+wait-serial busybox shell
+serial echo CELL_SD_START; ls -l /dev/mmcblk* 2>&1; cat /sys/block/mmcblk0/size 2>&1; dmesg | grep -i -E 'sdhost|mmc0|mmcblk0'; echo CELL_SD_END\r
+wait-serial CELL_SD_END
+serial mkdir -p /mnt/sd 2>/dev/null; mount -t vfat /dev/mmcblk0p1 /mnt/sd; echo MOUNT_RC=$?\r
+wait-serial MOUNT_RC=
+serial ls -l /mnt/sd; echo LS_END\r
+wait-serial LS_END
+serial cat /mnt/sd/MARKER.TXT; echo CAT_END\r
+wait-serial PI1_SD_MARKER_42
+wait-serial CAT_END
+serial wc -c /mnt/sd/pi1-initramfs-modules.cpio 2>&1; echo WC_END\r
+wait-serial WC_END
+serial echo guest-written-by-pi1-sd-test > /mnt/sd/GUEST.TXT; sync; cat /mnt/sd/GUEST.TXT; echo WRITE_END\r
+wait-serial guest-written-by-pi1-sd-test
+wait-serial WRITE_END
+serial umount /mnt/sd; echo UMOUNT_RC=$?; echo $(uname -r) PI1SD_OK_$((40+2))\r
+wait-serial PI1SD_OK_42
+quit

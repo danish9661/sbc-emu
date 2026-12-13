@@ -1,0 +1,23 @@
+# Pi 1 (BCM2835) bus cell: BME280 chip-id over BSC1 + MCP3008 over SPI0,
+# driven from guest userspace by /bin/pi1bus (scripts/pi1-bus-helper.c,
+# packed into cache/pi1/pi1-bus-initramfs.cpio) because the stock kernel
+# ships i2c-bcm2835/spi-bcm2835/i2c-dev/spidev/dwc2 as modules and the
+# initramfs has none: no /dev/i2c-* or /dev/spidev* node exists. Also
+# records the sdhost/USB probe state (task 3 evidence) in the same boot.
+#   sbc-emu run --board pi1b --model zerow --kernel cache/pi1/kernel.img \
+#     --initrd cache/pi1/pi1-bus-initramfs.cpio --net none \
+#     --script scripts/pi1-bus-i2c.txt --timeout 600
+wait-serial busybox shell
+serial ls /dev | grep -E 'i2c|spidev'; echo NODEV_END\r
+wait-serial NODEV_END
+serial /bin/pi1bus; echo HELPER_RC=$?\r
+wait-serial PI1BUS=OK
+serial dmesg | grep -i sdhost; echo SDHOST_END\r
+wait-serial SDHOST_END
+serial ls /sys/bus/usb/devices 2>&1; echo USBDEV_END\r
+wait-serial USBDEV_END
+serial dmesg | grep -i -E 'dwc2|bcm2835-usb|20980000'; echo USBDMESG_END\r
+wait-serial USBDMESG_END
+serial echo $(cat /proc/device-tree/model) $(uname -m) PI1BUS_OK_42\r
+wait-serial PI1BUS_OK_42
+quit

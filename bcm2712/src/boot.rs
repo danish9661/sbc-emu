@@ -27,7 +27,7 @@ pub const DEFAULT_CMDLINE: &str = "console=ttyAMA10,115200 earlycon=pl011,mmio32
 /// audio options would add is modelled.
 pub fn firmware() -> Firmware<'static> {
     Firmware {
-        sections: &["pi5", "board-type=0x17"], arm64_default: true, serial0: "ttyAMA10", serial1: "ttyAMA1",
+        sections: &["pi5", "board-type=0x17"], arm64_default: true, kernel32_default: false, serial0: "ttyAMA10", serial1: "ttyAMA1",
         kms: false, composite: false, audio: false, kernels: &["kernel_2712.img", "kernel8.img"],
     }
 }
@@ -44,8 +44,11 @@ pub fn read_sd_boot(disk: &mut dyn bcm2711::sdhci::Disk) -> Result<(SdBoot, Vec<
 }
 
 /// Load the kernel (an arm64 `Image`, or gzip'd), the initramfs and the adjusted device tree,
-/// and start core 0. Returns the `crate::fdt::UNMODELLED` paths this tree lacks.
-pub fn boot_linux(m: &mut Machine, kernel: &[u8], stock_dtb: &[u8], initrd: Option<&[u8]>, cmdline: &str) -> Result<Vec<&'static str>, String> {
+/// and start core 0. With `display`, the firmware framebuffer in the top `machine::FB_MEM`
+/// of RAM is allocated (the mailbox's slot) and handed to Linux as a `simple-framebuffer`
+/// below the RAM it is given, as the Pi 4's firmware does; without it, Linux gets all the
+/// RAM and there is no display. Returns the `crate::fdt::UNMODELLED` paths this tree lacks.
+pub fn boot_linux(m: &mut Machine, kernel: &[u8], stock_dtb: &[u8], initrd: Option<&[u8]>, cmdline: &str, display: bool) -> Result<Vec<&'static str>, String> {
     let image = emu_core::arm64_image::kernel_image(kernel)?;
     let ram = m.soc.ram.len() as u64;
     let text_offset = u64::from_le_bytes(image[8..16].try_into().unwrap());
@@ -62,7 +65,13 @@ pub fn boot_linux(m: &mut Machine, kernel: &[u8], stock_dtb: &[u8], initrd: Opti
         }
         None => None,
     };
-    let info = BootInfo { model: crate::MODEL, revision: m.revision, serial: bcm2711::mailbox::SERIAL, ram, cmdline, initrd: initrd_range, cpus: m.cpus.len() as u32 };
+    let fb = if display {
+        m.soc.mbox.firmware_alloc();
+        let f = &m.soc.mbox.fb;
+        Some((f.base, f.width, f.height, f.pitch()))
+    } else { None };
+    let linux_ram = fb.map_or(ram, |(base, ..)| base);
+    let info = BootInfo { model: crate::MODEL, revision: m.revision, serial: bcm2711::mailbox::SERIAL, ram: linux_ram, fb, cmdline, initrd: initrd_range, cpus: m.cpus.len() as u32 };
     let (dtb, missing) = fdt::prepare(stock_dtb, &info)?;
     if DTB + dtb.len() as u64 > INITRD { return Err("the device tree is larger than 1 MiB".into()); }
     m.load(DTB, &dtb);

@@ -1,0 +1,19 @@
+# Pi 5 HTTPS via shipped OpenSSL fixture stack (round 7, worker P).
+# Same guest bytes as scripts/pi5v6-slaac.txt. Same OpenSSL 3.3.7 +
+# CA bundle as the Pi 4 fixture's httpsget, request fed with stdin
+# held open 5s (`{ cat req; sleep 5; } |`) because s_client exits on
+# stdin EOF before the response arrives. Request bytes use
+# printf '%b' octal CRLF (a literal \n in a serial line becomes CR
+# via unescape). v4 leg: default DHCP resolv.conf, connect
+# example.com by name. v6 leg: resolv.conf = DNS64 fd00:10::1,
+# connect A-only api.github.com by name (its AAAA is the DNS64
+# synthesis).
+wait-serial SBCNET_READY
+sleep 3
+serial cat /tmp/lease; cat /etc/resolv.conf; cat /proc/net/if_inet6; echo DONE1-$((6*7))\n
+wait-serial DONE1-42
+serial printf '%b' 'GET / HTTP/1.0\015\012Host: example.com\015\012Connection: close\015\012\015\012' > /tmp/req; { cat /tmp/req; sleep 5; } | /usr/bin/openssl s_client -connect example.com:443 -servername example.com -verify_return_error > /tmp/body 2>/tmp/err; echo HTTPS_RC=$?; grep -E 'Verify return code' /tmp/body /tmp/err; grep -m1 'HTTP/1' /tmp/body; wc -c /tmp/body; echo DONE2-$((6*7))\n
+wait-serial DONE2-42
+serial cp /etc/resolv.conf /tmp/resolv.v4; echo nameserver fd00:10::1 > /etc/resolv.conf; nslookup api.github.com; echo NS6_RC=$?; printf '%b' 'GET / HTTP/1.0\015\012Host: api.github.com\015\012User-Agent: pi5v6-cell\015\012Connection: close\015\012\015\012' > /tmp/req6; { cat /tmp/req6; sleep 5; } | /usr/bin/openssl s_client -connect api.github.com:443 -servername api.github.com -verify_return_error > /tmp/body6 2>/tmp/err6; echo HTTPS6_RC=$?; grep -E 'Verify return code' /tmp/body6 /tmp/err6; grep -m1 'HTTP/1' /tmp/body6; wc -c /tmp/body6; echo DONE3-$((6*7))\n
+wait-serial DONE3-42
+quit

@@ -62,6 +62,7 @@ dependencies = [
 name = "bcm2837"
 version = "0.1.0"
 dependencies = [
+ "arm-a32",
  "arm-a64",
  "bcm2711",
  "emu-core",
@@ -260,6 +261,7 @@ dependencies = [
  "rk3588",
  "rockchip-rk3288",
  "sbc-machine",
+ "sbc-net",
  "starfive-jh7110",
  "tegra210",
  "tegra234",
@@ -274,6 +276,7 @@ dependencies = [
  "arm-a32",
  "arm-a64",
  "bcm2711",
+ "bcm2712",
  "bcm2837",
  "emu-core",
  "esp-soc",
@@ -287,6 +290,7 @@ dependencies = [
  "rk3588",
  "rockchip-rk3288",
  "ruzstd",
+ "sbc-net",
  "simd-jit",
  "starfive-jh7110",
  "tegra210",

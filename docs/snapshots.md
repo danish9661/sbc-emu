@@ -6,6 +6,7 @@ not zero and what the guest has written to its disks. Restored, the guest goes o
 | Board | |
 |---|---|
 | Raspberry Pi 4 | yes (script `save`, monitor `savevm`/`loadvm`, `--restore`) |
+| Raspberry Pi 1 / Zero / Zero W | yes (script `save`, Ctrl-A s, `--restore`; refused with a `--sd-persist` card) |
 | Orange Pi 5, Orange Pi One, Tinker Board, Orange Pi RV | yes (below) |
 | The other boards | not yet |
 

@@ -30,3 +30,17 @@ pub use emu_core::usb as usbdev;
 pub mod xhci;
 
 pub use machine::{CoreState, Machine, Stop};
+
+thread_local! {
+    /// Ethernet MAC published in the generated device tree (the firmware
+    /// would copy the board's OTP MAC here). The CLI sets it per run
+    /// (`--mac`) so concurrent guests on a shared gateway room pool get
+    /// distinct DHCP leases; host-side only, never part of a snapshot.
+    static ETH_MAC: std::cell::Cell<[u8; 6]> = const { std::cell::Cell::new([0x02, 0x5b, 0xc0, 0x00, 0x00, 0x01]) };
+}
+
+/// Set the Ethernet MAC the next generated Pi 4 device tree carries.
+pub fn set_eth_mac(mac: [u8; 6]) { ETH_MAC.with(|m| m.set(mac)); }
+
+/// The Ethernet MAC the generated device tree currently carries.
+pub fn eth_mac() -> [u8; 6] { ETH_MAC.with(|m| m.get()) }

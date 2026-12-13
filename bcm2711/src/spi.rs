@@ -21,6 +21,12 @@ pub struct Spi {
     dlen: u32,
     rx: VecDeque<u8>,
     pub adc: Mcp3008,
+    /// Optional host reply bytes (cycled on CE0). Empty keeps the MCP3008.
+    host_reply: Vec<u8>,
+    host_pos: usize,
+    /// Bytes sent in the current CE0 transaction and completed captures.
+    tx: Vec<u8>,
+    captures: Vec<Vec<u8>>,
 }
 
 impl Default for Spi {
@@ -28,7 +34,14 @@ impl Default for Spi {
 }
 
 impl Spi {
-    pub fn new() -> Self { Spi { cs: 0x0004_1000, clk: 0, dlen: 0, rx: VecDeque::new(), adc: Mcp3008::new() } }
+    pub fn new() -> Self { Spi { cs: 0x0004_1000, clk: 0, dlen: 0, rx: VecDeque::new(), adc: Mcp3008::new(),
+        host_reply: Vec::new(), host_pos: 0, tx: Vec::new(), captures: Vec::new() } }
+
+    /// Install generic reply bytes for CE0 (empty = stock MCP3008).
+    pub fn host_reply(&mut self, bytes: &[u8]) { self.host_reply = bytes.to_vec(); self.host_pos = 0; }
+
+    /// Drain captured CE0 transactions (bytes the guest shifted out).
+    pub fn take_captures(&mut self) -> Vec<Vec<u8>> { std::mem::take(&mut self.captures) }
 
     fn status(&self) -> u32 {
         let mut s = self.cs & 0x0000_ffff | CS_TXD;
@@ -59,10 +72,31 @@ impl Spi {
         match off {
             0x00 => {
                 if v & (1 << 5) != 0 { self.rx.clear(); }
+                let was_ta = self.cs & CS_TA != 0;
                 self.cs = v & !CS_CLEAR;
+                // Linux clears TA at the end of every transfer (including
+                // CE1); flush the captured bytes there, not only on CE0
+                // release in the machine.
+                if was_ta && self.cs & CS_TA == 0 && !self.tx.is_empty() {
+                    self.captures.push(std::mem::take(&mut self.tx));
+                    if self.captures.len() > 4096 { self.captures.drain(..2048); }
+                }
             }
             0x04 => {
-                let rx = if self.cs & CS_TA != 0 && ce0 { self.adc.exchange(v as u8) } else { 0xff };
+                let active = self.cs & CS_TA != 0;
+                let rx = if active {
+                    // CE0 keeps the stock MCP3008 behaviour; CE1 (or any other
+                    // selected device) uses the generic host reply when set.
+                    let out = if ce0 && self.host_reply.is_empty() {
+                        self.adc.exchange(v as u8)
+                    } else if !self.host_reply.is_empty() {
+                        let b = self.host_reply[self.host_pos % self.host_reply.len()];
+                        self.host_pos = (self.host_pos + 1) % self.host_reply.len();
+                        b
+                    } else { 0xff };
+                    self.tx.push(v as u8);
+                    out
+                } else { 0xff };
                 if self.cs & CS_TA != 0 { self.rx.push_back(rx); }
             }
             0x08 => self.clk = v,
@@ -72,7 +106,44 @@ impl Spi {
     }
 
     /// CE0 released: the device's transaction ends.
-    pub fn deselect(&mut self) { self.adc.reset(); }
+    pub fn deselect(&mut self) {
+        self.adc.reset();
+        if !self.tx.is_empty() {
+            self.captures.push(std::mem::take(&mut self.tx));
+            if self.captures.len() > 4096 { self.captures.drain(..2048); }
+        }
+    }
+
+    /// Snapshot state (the boards whose snapshot layout includes SPI0 call
+    /// this; the Pi 4's does not, so this is new state, not a layout change
+    /// there). The ADC's channel voltages and VREF are configuration the
+    /// restoring machine constructs identically (`Spi::new`), so only the
+    /// bit-serial transaction state is saved; the generic host reply is
+    /// saved whole, position included.
+    pub fn save_state(&self, w: &mut emu_core::snap::W) {
+        w.tag("spi0-v1");
+        for v in [self.cs, self.clk, self.dlen] { w.u32(v); }
+        w.bytes(&self.rx.iter().copied().collect::<Vec<u8>>());
+        w.u8(self.adc.state); w.u8(self.adc.cmd);
+        w.bytes(&self.adc.out.iter().map(|&b| b as u8).collect::<Vec<u8>>());
+        w.bytes(&self.host_reply); w.u64(self.host_pos as u64);
+        w.bytes(&self.tx);
+        w.u64(self.captures.len() as u64);
+        for c in &self.captures { w.bytes(c); }
+    }
+
+    pub fn load_state(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
+        r.tag("spi0-v1")?;
+        for v in [&mut self.cs, &mut self.clk, &mut self.dlen] { *v = r.u32()?; }
+        self.rx = r.bytes()?.iter().copied().collect();
+        self.adc.state = r.u8()?; self.adc.cmd = r.u8()?;
+        self.adc.out = r.bytes()?.iter().map(|&b| b != 0).collect();
+        self.host_reply = r.bytes()?.to_vec(); self.host_pos = r.u64()? as usize;
+        self.tx = r.bytes()?.to_vec();
+        self.captures.clear();
+        for _ in 0..r.u64()? { self.captures.push(r.bytes()?.to_vec()); }
+        Ok(())
+    }
 }
 
 /// MCP3008: 8-channel 10-bit ADC. Bit-serial: wait for the start bit, take SGL/DIFF and D2..D0,

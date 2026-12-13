@@ -87,6 +87,10 @@ pub struct Firmware<'a> {
     /// the board's firmware loads a 64-bit kernel without `arm_64bit=1` (the Pi 4's does,
     /// the Pi 3's loads the 32-bit `kernel7.img`)
     pub arm64_default: bool,
+    /// the board's firmware loads a 32-bit kernel without `arm_64bit=1` and has no 64-bit
+    /// kernel path at all (the Pi 1's `kernel.img`); a 64-bit-only board leaves this false
+    /// and `arm_64bit=0` (or a silent default) stays an error there
+    pub kernel32_default: bool,
     /// the Linux devices behind the `serial0` and `serial1` aliases
     pub serial0: &'a str,
     pub serial1: &'a str,
@@ -107,7 +111,7 @@ pub struct Firmware<'a> {
 /// The Pi 4's firmware: `[pi4]`, serial0 is the PL011 here (the mini UART is the Bluetooth
 /// controller's, or `--serial1`).
 pub const PI4_FIRMWARE: Firmware<'static> = Firmware {
-    sections: &["pi4", "pi400", "board-type=0x11"], arm64_default: true, serial0: "ttyAMA0", serial1: "ttyS0", kms: true, composite: false, audio: false,
+    sections: &["pi4", "pi400", "board-type=0x11"], arm64_default: true, kernel32_default: false, serial0: "ttyAMA0", serial1: "ttyS0", kms: true, composite: false, audio: false,
     kernels: &["kernel8.img"],
 };
 
@@ -213,10 +217,10 @@ pub fn read_sd_boot_for(disk: &mut dyn crate::sdhci::Disk, fw: &Firmware) -> Res
     let config = fat.read_file("config.txt").map(|c| String::from_utf8_lossy(&c).into_owned()).unwrap_or_default();
     let BootConfig { kernel: mut kernel_name, kernel_set, initramfs: mut initramfs_name, cmdline: mut cmdline_name, os_prefix, auto_initramfs, arm64, mut notes, kms,
                      outputs, sdtv_mode, enable_tvout, disable_fw_kms_setup, audio } = parse_config(&config, fw);
-    if arm64 == Some(false) {
+    if arm64 == Some(false) && !fw.kernel32_default {
         return Err("config.txt asks for a 32-bit kernel (arm_64bit=0): not supported".into());
     }
-    if arm64.is_none() && !fw.arm64_default && !kernel_set {
+    if arm64.is_none() && !fw.arm64_default && !fw.kernel32_default && !kernel_set {
         return Err("config.txt does not ask for a 64-bit kernel (arm_64bit=1); this board's firmware would start the 32-bit kernel7.img: not supported".into());
     }
     if !kernel_set {
@@ -289,7 +293,7 @@ mod tests {
         let pi4 = parse_config(CONFIG, &PI4_FIRMWARE);
         assert_eq!((pi4.kernel.as_str(), pi4.cmdline.as_str(), pi4.initramfs.as_deref()), ("pi4.img", "cmdline.txt", Some("extra.cpio")));
         assert!(pi4.auto_initramfs && pi4.arm64 == Some(true));
-        let pi3 = Firmware { sections: &["pi3", "pi3+"], arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true, audio: true, kernels: &["kernel8.img"] };
+        let pi3 = Firmware { sections: &["pi3", "pi3+"], arm64_default: false, kernel32_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true, audio: true, kernels: &["kernel8.img"] };
         let c = parse_config(CONFIG, &pi3);
         assert!(!c.kms);
         assert!(parse_config("[pi3]\ndtoverlay=vc4-kms-v3d,cma-128\n", &pi3).kms);
@@ -315,7 +319,7 @@ mod tests {
 
     #[test]
     fn composite_from_the_overlay_and_sdtv_mode() {
-        let pi3 = Firmware { sections: &["pi3"], arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true, audio: true, kernels: &["kernel8.img"] };
+        let pi3 = Firmware { sections: &["pi3"], arm64_default: false, kernel32_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true, audio: true, kernels: &["kernel8.img"] };
         let c = parse_config("dtoverlay=vc4-kms-v3d\ndisable_fw_kms_setup=1\n", &pi3);
         assert_eq!((c.outputs, c.disable_fw_kms_setup), (KmsOutputs { hdmi: true, composite: false }, true));
         let c = parse_config("dtoverlay=vc4-kms-v3d,cma-128,composite\nsdtv_mode=2\n", &pi3);

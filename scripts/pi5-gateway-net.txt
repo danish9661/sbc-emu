@@ -1,0 +1,25 @@
+# Raspberry Pi 5, direct boot + gateway bridge: the RP1's Ethernet (macb)
+# on --net gateway (the OpenHW unified gateway's own DHCP/DNS/NAT, bridged
+# raw over the RP1 GEM's VirtualNet). The direct-boot files of
+# scripts/pi5-kernel.txt (stock kernel_2712.img gunzipped + the board's
+# bcm2712-rpi-5-b.dtb + mkinitramfs busybox). The stock kernel has
+# CONFIG_IPV6=m, so this cell is IPv4: DHCP lease from the gateway,
+# ping the gateway, DNS lookup, HTTP fetch.
+#   sbc-emu run --board pi5 --kernel cache/pi5/Image \
+#     --dtb cache/pi5/bcm2712-rpi-5-b.dtb --initrd cache/pi5/initramfs.cpio \
+#     --net gateway --gateway-url ws://127.0.0.1:5041/api/network-gateway \
+#     --script scripts/pi5-gateway-net.txt --timeout 600
+# Each value is waited for (the $((...)) and quotes keep the echoed
+# command line from matching).
+wait-serial pi5#
+serial printf '#!/bin/sh\n[ "$1" = bound ] && ip addr add $ip/$mask dev $interface && ip route add default via $router && echo nameserver $router > /etc/resolv.conf\nexit 0\n' > /tmp/dhcp; chmod +x /tmp/dhcp\r
+wait-serial dhcp
+serial ip link set eth0 up; sleep 2; udhcpc -i eth0 -n -q -t 5 -s /tmp/dhcp >/dev/null 2>&1; ip -4 addr show eth0 | grep inet; ip route | grep default; echo DHCP_DONE-$((6*7))\r
+wait-serial DHCP_DONE-42
+serial GW=$(ip route | awk '/default/{print $3}'); echo GW_$GW; ping -c 3 $GW; echo PING_RC=$?; echo DONE2-$((6*7))\r
+wait-serial DONE2-42
+serial nslookup example.com; echo NS_RC=$?; echo DONE3-$((6*7))\r
+wait-serial DONE3-42
+serial wget -qO /tmp/ex.html http://example.com/; echo WGET_RC=$?; wc -c /tmp/ex.html; echo DONE4-$((6*7))\r
+wait-serial DONE4-42
+serial poweroff -f\r

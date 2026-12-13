@@ -1,0 +1,24 @@
+# Pi 1 (BCM2835) /dev-path cells over the stock kernel's own drivers,
+# loaded from cache/pi1/pi1-initramfs-modules.cpio (built by
+# scripts/pi1-modules-fixture.sh: i2c-bcm2835 + i2c-dev + spi-bcm2835 +
+# spidev + roles + dwc2 for 6.18.50+, insmod'ed by init before the shell).
+#   sbc-emu run --board pi1b --model zerow --kernel cache/pi1/kernel.img \
+#     --initrd cache/pi1/pi1-initramfs-modules.cpio --net none \
+#     --script scripts/pi1-modules.txt --timeout 600
+# Cells: (a) /dev/i2c-1 ACK scan finds 0x76 + chip-id 0x60 via i2c-dev;
+# (b) /dev/spidev0.0 mode + MCP3008 CH2 transfer; (c) dwc2 probe +
+# root hub under /sys/bus/usb/devices (no device attached).
+wait-serial busybox shell
+serial echo CELL_I2C_START; ls -l /dev/i2c-* 2>&1; /bin/pi1bus i2cdev; echo CELL_I2C_END\r
+wait-serial CELL_I2C_END
+serial echo CELL_SPI_START; ls -l /dev/spidev* 2>&1; /bin/pi1bus spidev; echo CELL_SPI_END\r
+wait-serial CELL_SPI_END
+serial echo CELL_USB_START; ls /sys/bus/usb/devices 2>&1; for d in /sys/bus/usb/devices/*; do [ -f $d/product ] && echo USBDEV $d $(cat $d/product); done; echo CELL_USB_END\r
+wait-serial CELL_USB_END
+serial echo CELL_DMESG_START; dmesg | grep -i -E 'dwc2|bcm2835-i2c|spi|i2c-dev|usb 1|hub 1|root hub'; echo CELL_DMESG_END\r
+wait-serial CELL_DMESG_END
+serial lsmod; echo LSMOD_END\r
+wait-serial LSMOD_END
+serial echo $(uname -r) PI1MOD_OK_42\r
+wait-serial PI1MOD_OK_42
+quit

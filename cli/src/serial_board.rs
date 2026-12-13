@@ -96,6 +96,9 @@ pub(crate) trait SerialBoard: gdb::Target {
     fn take_eth_frames(&mut self) -> Vec<(&'static str, u64, Vec<u8>)> {
         Vec::new()
     }
+    /// Pump one slice of the gateway bridge (`--net gateway`): guest egress
+    /// frames out to the gateway room, gateway replies in. Default: no bridge.
+    fn pump_gateway(&mut self) {}
     /// Virtual time (ns) the next `run` does not go past (a co-simulation's next exchange).
     fn set_horizon(&mut self, _t: u64) {}
     /// The bus of the board's IMU a co-simulator can feed (`imu` in the hello), if it has one.
@@ -852,6 +855,7 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         for (port, t, f) in m.take_eth_frames() {
             if let Some(ls) = lockstep.as_mut() { ls.eth_frame(port, t, &f); }
         }
+        m.pump_gateway();
         for ev in m.take_gpio_events() {
             let line = ev.to_string();
             eprintln!("\r[{tag}] gpio {line} at t={:.6}s\r", ev.t as f64 / 1e9);

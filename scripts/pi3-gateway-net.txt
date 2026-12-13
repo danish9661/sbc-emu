@@ -1,0 +1,22 @@
+# Pi 3B+ guest internet (v4) through the OpenHW unified gateway.
+# Guest bytes: stock arm64 kernel8.img + the pi4-gateway initramfs
+# (scripts/pi4-gateway-fixture.sh; its init waits for eth0 — USB
+# enumeration race on Pi 3 — DHCPs via /udhcpc.script, prints
+# SBCNET_READY and drops a shell on ttyS0):
+#   sbc-emu run --board pi3b --model 3b+ --kernel cache/pi3/Image \
+#     --initrd cache/pi4-gateway/initramfs-gateway.cpio \
+#     --smp 1 --no-display --net gateway \
+#     --gateway-url ws://127.0.0.1:5041/api/network-gateway \
+#     --script scripts/pi3-gateway-net.txt --timeout 600
+# Markers are computed so the echoed command line does not match the waits.
+wait-serial SBCNET_READY
+sleep 3
+serial cat /tmp/lease; ifconfig eth0; route -n; echo DONE1-$((6*7))\n
+wait-serial DONE1-42
+serial ping -c 2 -W 3 192.168.4.1; echo PING_RC=$?; echo DONE2-$((6*7))\n
+wait-serial DONE2-42
+serial nslookup example.com; echo NS_RC=$?; echo DONE3-$((6*7))\n
+wait-serial DONE3-42
+serial wget -qO /tmp/ex.html http://example.com/; echo WGET_RC=$?; wc -c /tmp/ex.html; head -c 200 /tmp/ex.html; echo; echo DONE4-$((6*7))\n
+wait-serial DONE4-42
+quit

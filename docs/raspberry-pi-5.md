@@ -29,7 +29,8 @@ sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img --hostfwd tcp::2222-:22 
 | More | the debug UART (PL011 `uart10`, ttyAMA10), the mailbox's firmware properties, the system timer, the RNG200 (`/dev/hwrng`), the AVS temperature sensor (`thermal_zone0`, 45 °C, with the Pi 5's coefficients), the PM watchdog | |
 | Threads, snapshots, gdb | `--threads multi` (a host thread per core), `save FILE` in a script and `--restore`, `--gdb PORT` (four threads) as on the Pi 4; the RP1 runs in both modes (with threads its network and USB are serviced every 0.5 ms of host time, as the Pi 4's), and its state (PCIe, MSI-X, Ethernet, USB with the stick's written sectors, GPIO, the virtual network) is in the snapshot | `scripts/pi5-restore.txt` resumes the root shell `pi5-shell.txt` saves (6 s, either way); `tools/gdb-check.py pi5`; unit tests (`cargo test -p bcm2712`) |
 | Lock-step | a node of a lock-step kernel (`--lockstep ADDR`, `--lockstep-record`, `--lockstep-replay`, [lockstep.md](lockstep.md)) as the RK3588 boards are: the run stops at the kernel's horizon and the node reports its next wake-up, so inputs reach the guest at their exact time; its ports are the console and, with `--net lockstep`, `eth0`; on one host thread (`--threads multi` is refused) | unit tests (`cargo test -p bcm2712`: the horizon, the wired port; `cargo test -p sbc-emu`: eth events both ways); two lock-step nodes (this board and an RK3588 board) talking over the `eth0` wire, run twice with identical events |
-| Direct boot | `--kernel Image --dtb bcm2712-rpi-5-b.dtb [--initrd FILE] [--append ARGS]`: the same tree adjustments; the default command line puts the console and `earlycon` on the debug UART | `scripts/pi5-kernel.txt` (a BusyBox initramfs from `mkinitramfs --board pi5`): the shell at 1.4 s of guest time, the whole script in 4.5 s; with `--ram-mb 8192` revision `d04170`, 8054 MiB `MemTotal` |
+| Direct boot | `--kernel Image --dtb bcm2712-rpi-5-b.dtb [--initrd FILE] [--append ARGS]`: the same tree adjustments; the default command line puts the console and `earlycon` on the debug UART | `scripts/pi5-kernel.txt` (a BusyBox initramfs from `mkinitramfs --board pi5`): the shell at 1.4 s of guest time, the whole script in 4.5 s; with `--ram-mb 8192` revision `d04170`, 8038 MiB `MemTotal` (8192 minus the 16 MiB firmware-framebuffer slot) |
+| Firmware framebuffer (simplefb console, screenshot) | the mailbox framebuffer allocated in the top 16 MiB of RAM, outside the RAM Linux is given, handed over as a root `simple-framebuffer` (1024×768, `a8r8g8b8`); `--no-display` boots without it; **no HDMI/KMS pipeline** (the display nodes stay disabled, so `vc4` cannot probe) | `scripts/pi5-fb.txt`: `/dev/fb0` present, `virtual_size` 1024,768, fbcon text on `/dev/tty1` in the screenshot PNG (exactly black + fbcon grey, 406 glyph pixels in the top text row after a clear) — 1.464 G insns / 2.726 s virtual / 2.82 s wall, RSS 142800 KiB; `taskset -c 0-7` repeat: identical PNG (sha256 `e6cca053…`), 143312 KiB (see FEATURES.md) |
 | PCIe and the RP1 | `pcie2` (`pcie-brcmstb`) brings its link up (x4, 5 GT/s) and finds the RP1 (`1de4:0001`, "RP1 PCIe 2.0 South Bridge") on bus 1; the `rp1` driver binds and allocates its 61 MSI-X vectors, which reach the GIC through MIP0 | `lspci` on Raspberry Pi OS; `scripts/pi5-rp1.txt`, `scripts/pi5-rp1-sd.txt` |
 | Ethernet | the RP1's Cadence GEM (`macb`) with its BCM54213PE PHY: `eth0` with the MAC address in the tree, a 1 Gb/s link, on sbc-net's virtual network: `--net nat` (default: the host's network through NAT, `--hostfwd` for ports into the guest), `local` (gateway, DHCP, DNS) or `none`; or `--net lockstep`: the port is a lock-step kernel's `eth0`, the frames the guest sends go out as `frame` events stamped when the MAC took them, frames in reach the MAC at their time ([lockstep.md](lockstep.md) "Ethernet") | Raspberry Pi OS's NetworkManager takes a DHCP lease by itself and the gateway answers pings (`scripts/pi5-rp1-sd.txt`); under BusyBox `udhcpc`, `ping`, a TCP connection to the gateway (`scripts/pi5-rp1.txt`) |
 | USB | the RP1's two DWC3 hosts (`dwc3`, `xhci-hcd`), each serving one of the board's pairs of USB-A sockets: two USB 2.0 root ports (the black socket, and the high-speed lines of the blue one) and one USB 3.0 port (the blue socket's SuperSpeed lines), as Linux lists them on the board (`xhci-hcd/2p, 480M` and `/1p, 5000M`); the emulated keyboard on the first host, the tablet on the second | `lsusb`: four root hubs, `1209:0001` and `1209:0002`; the hubs' `maxchild` 2, 1, 2, 1 (`scripts/pi5-rp1.txt`) |
@@ -97,8 +98,11 @@ the kernel. None of that runs here; `bcm2712/src/boot.rs` does what they leave b
 - `cmdline.txt` after the tree's own `bootargs` (`reboot=w coherent_pool=1M 8250.nr_uarts=1 …`),
   `console=serial0` turned into `ttyAMA10` (the debug UART, by its `serial10` alias), the
   initramfs in `/chosen`, `/memory` for the RAM, `/system`'s revision and serial number, the model
-  string. What the real firmware also adds (the MAC address, fake NUMA nodes, the framebuffer
-  size) is left out.
+  string, and the firmware framebuffer: the mailbox's slot in the top 16 MiB of RAM is
+  allocated before Linux starts and described as a root `simple-framebuffer` node (the
+  RAM in `/memory` ends below it, as the Pi 4's firmware carve-out does; `--no-display`
+  leaves both out). What the real firmware also adds (the MAC address, fake NUMA nodes)
+  is left out.
 - Every device of the stock tree this machine does not model is set to `status = "disabled"`
   (`bcm2712/src/fdt.rs`, `UNMODELLED`), with the step that will bring it back. In the RP1's
   subtree only the modelled blocks stay on (`RP1_MODELLED`: its clocks, GPIO, Ethernet, the two
@@ -126,6 +130,7 @@ above 64 GiB (the tree's `soc@107c000000` maps its addresses 0..2 GiB to `0x10_0
 | Always-on GPIO (`gio_aon`) | `0x10_7d51_7c00` | Broadcom STB GPIO, two banks (`bcm2712/src/periph.rs`) | `gpio-brcmstb` |
 | Pin controllers | `0x10_7d50_4100`, `0x10_7d51_0700` | register blocks | `pinctrl-bcm2712` |
 | Mailbox | `0x10_7c01_3880`, SPI 0x21 | `bcm2711::mailbox`: revision, serial, clocks (ARM at 2.4 GHz, core), power, temperature | `raspberrypi-firmware`, `clk-raspberrypi`, `raspberrypi-power` |
+| Firmware framebuffer | top 16 MiB of RAM (e.g. `0x7f00_0000` at 2 GiB), outside Linux's RAM | the mailbox's framebuffer slot, pre-allocated by the boot; a root `simple-framebuffer` node (1024×768, stride 4096, `a8r8g8b8`) in the patched tree | `simplefb` (`/dev/fb0`), `fbcon` (`/dev/tty1`) |
 | System timer | `0x10_7c00_3000`, SPIs 0x40–0x43 | `bcm2711::periph::SysTimer` | `bcm2835_timer` |
 | PM / watchdog | `0x10_7d20_0000` | `bcm2711::periph::Pm` | `bcm2835-wdt`, `bcm2835-power` |
 | RNG200 | `0x10_7d20_8000` | `bcm2711::periph::Rng200` | `iproc-rng200` |
@@ -148,10 +153,49 @@ above 64 GiB (the tree's `soc@107c000000` maps its addresses 0..2 GiB to `0x10_0
 | The SoC's GPIO bank (power button, Wi-Fi and Bluetooth enables); the OTP (the MAC address is written into the tree instead) | c |
 | Wi-Fi (CYW43455 on `sdio2`) and Bluetooth (on `uarta`) | c |
 | The firmware's real-time clock | later |
-| HDMI, the display pipeline, V3D 7.1, HEVC, the ISP and cameras, the USB-C port's DWC2, the PMU | not planned (the robot's head computer is headless) |
+| The HDMI/KMS display pipeline (below), V3D 7.1, HEVC, the ISP and cameras, the USB-C port's DWC2, the PMU | not planned (the robot's head computer is headless). The firmware `simple-framebuffer` console above is modelled; it is not HDMI |
 | The D0 stepping (`bcm2712d0-rpi-5-b.dtb`, the 16 GB board), the Pi 500 and CM5 | not planned yet |
-| In the browser | not yet (the crate is not in `sbc-emu-wasm`) |
+| In the browser | boots direct and from SD (serial console); `sbc_fb_render` returns the simplefb framebuffer (compile-checked, no browser cell yet) |
 | Snapshots of an older layout (`pi5-machine-v1`, before the RP1; `v2`, before each USB host's second USB 2.0 port) | they do not load: boot again and save a new one |
+
+HDMI/display audit (2026-12-12, updated 2026-12-13): the whole KMS
+pipeline is still absent by design, but the firmware simplefb slice
+proved small and is now modelled (the FEATURES.md Pi 5 display row is
+✅ for the framebuffer/screenshot only; HDMI/KMS stays ⏳). Why it is
+small: this board's boot patches the stock tree (`bcm2712/src/boot.rs`,
+`bcm2712/src/fdt.rs`, decisions D2) and already disables every KMS node
+— in the stock `bcm2712-rpi-5-b.dtb` they ship `status = "disabled"`
+(pixelvalve×2, mop, moplet, HDMI clocks/DDC, `hdmi@7c701400` and
+`hdmi@7c706400`, the display `intc`, the IOMMUs, `syscon`, the `gpu`
+node) and `fdt.rs` re-disables them, and `config.txt`'s
+`dtoverlay=vc4-kms-v3d` is reported and ignored (`firmware().kms` is
+false), so `vc4` cannot probe or become the DRM master in either boot
+path (direct or SD). The Pi 5 kernel (`kernel_2712.img`) has the
+fbdev `simplefb` driver built in (its `simple-framebuffer` formats and
+registration strings are in the image), so no HDMI TX, clock or DDC
+model is needed for a console: the slice is the Pi 4's firmware
+framebuffer pattern on this tree — the mailbox framebuffer carved out
+of the top 16 MiB of RAM (`machine::FB_MEM`, which was
+`Mailbox::new(0, 0, …)` "no framebuffer"), pre-allocated by
+`boot_linux` (`--no-display` leaves it and the node out), a root
+`simple-framebuffer` node in the patched tree (the stock
+`brcm,bcm2708-fb` node stays disabled), and a `Screen` impl in
+`cli/src/pi5.rs` (the RP1 keyboard/tablet included, so `type` and VNC
+input reach tty1; `--screenshot`/`--vnc` are accepted). The wasm
+`sbc_fb_render` returns this framebuffer too (compile-checked only,
+no browser cell). Cell `scripts/pi5-fb.txt`: numbers and the PNG
+analysis (2 colours, 406 grey glyph pixels in rows 2–13 after clearing
+the boot logo, identical PNG under `taskset -c 0-7`) in FEATURES.md;
+`scripts/pi5-kernel.txt` regression and the `--no-display` negative
+control pass. Remaining for real HDMI/KMS, in order: enable the stock
+nodes (pixelvalve@7c410000/7c411000, mop@7c500000, moplet@7c501000,
+their interrupt controller, `clock@7c700000`, DDC
+`i2c@7d508200`/`i2c@7d508280` + `interrupt-controller@7d508380`,
+`hdmi@7c701400`, `hdmi@7c706400`, `intc@7d503000`, the display/camera
+IOMMUs and `syscon@400018`, the `gpu` node) in a new
+`bcm2712/src/hdmi.rs` (HDMI TX registers, DDC/EDID, pixelvalve/MOP),
+with the firmware KMS setup the overlay would add (CMA, clocks,
+`video=` modes) — none of that is modelled today.
 
 Firmware property tags the mailbox answers as unknown: `0x30048` (the kernel's reboot notice),
 `0x30080` and `0x30097` (the EEPROM update status, from the image's EEPROM tools). Nothing waits on

@@ -2,7 +2,7 @@
 //! Pi 4B (`sbc_boot`, `sbc_boot_sd`), the Pi 3 family (BCM2837, `sbc_boot_pi3*`), the Tinker Board S (RK3288, `sbc_boot_tinker*`), the Orange
 //! Pi One (Allwinner H3, `sbc_boot_opi1`), the Orange Pi RV and the VisionFive 2 (StarFive JH7110,
 //! `sbc_boot_opirv`, `sbc_boot_vf2`),
-//! the Orange Pi 5 (RK3588S, `sbc_boot_opi5`), the Jetson Nano (Tegra X1, `sbc_boot_nano`), the
+//! the Orange Pi 5 (RK3588S, `sbc_boot_opi5`), the Raspberry Pi 5 (BCM2712, `sbc_boot_pi5`), the Jetson Nano (Tegra X1, `sbc_boot_nano`), the
 //! Jetson Orin Nano (Tegra234, `sbc_boot_orin_gpu_demo`) and the ESP32-S31 (`sbc_boot_s31`). Single-threaded: one machine per module instance, driven from a Web
 //! Worker. Exports for devices only one board has (the
 //! Pi's USB keyboard, GPIO, sensors, audio) do nothing on the others.
@@ -19,6 +19,20 @@ extern "C" {
 }
 #[cfg(not(target_arch = "wasm32"))]
 unsafe fn sbc_disk_read(_lba: f64, count: u32, out: *mut u8) { std::ptr::write_bytes(out, 0, count as usize * 512); }
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "env")]
+extern "C" {
+    /// Provided by the page: pump the external gateway uplink (see the
+    /// `sbc_net_*` exports). `n` frames were copied into `frames` (each
+    /// `u16 LE len` + bytes); the page sends them, then writes its reply
+    /// frames into the same buffer (same packing) and returns how many
+    /// BYTES of replies it wrote. Only called while a guest is running
+    /// and an uplink is selected.
+    fn sbc_net_frame(n: u32, frames: *mut u8) -> u32;
+}
+#[cfg(not(target_arch = "wasm32"))]
+unsafe fn sbc_net_frame(_n: u32, _frames: *mut u8) -> u32 { 0 }
 
 /// The SD card image as the page serves it (read lazily by HTTP range requests in the worker);
 /// writes stay in this overlay, so the served image is never modified.
@@ -72,6 +86,8 @@ enum Board {
     /// The ESP32-S31-Function-CoreBoard-1, booting from its mask ROM and flash image, with the
     /// serial input not yet taken by UART0 (it refuses input until Linux has set it up).
     Esp32S31(Box<esp32s31::Machine>, std::collections::VecDeque<u8>),
+    /// The Raspberry Pi 5 with how it was started (see `Pi5Boot`).
+    Pi5(Box<bcm2712::Machine>, Pi5Boot),
 }
 
 /// An Orange Pi 5 direct boot's inputs: the kernel, an initramfs and the command line.
@@ -102,6 +118,13 @@ struct Pi3Boot {
     direct: Option<(Vec<u8>, Option<Vec<u8>>, String)>,
 }
 
+/// How a Raspberry Pi 5 was started, so a reset (`reboot`) starts it the same way.
+struct Pi5Boot {
+    /// Direct boot (kernel, stock DTB, initrd, command line); None = from the SD card,
+    /// like the firmware (`config.txt` with its `[pi5]` sections).
+    direct: Option<DirectBoot>,
+}
+
 /// How a Tinker Board was started, so a reset (`reboot`) starts it the same way.
 struct TinkerBoot {
     /// The RTC's time at power-on (Unix seconds).
@@ -112,16 +135,16 @@ struct TinkerBoot {
 
 impl Board {
     fn run(&mut self, budget: u64) -> Stop {
-        match self { Board::Pi(m) => m.run(budget), Board::Pi3(m, _) => m.run(budget), Board::Tinker(m, _) => m.run(budget), Board::OrangePiOne(m, _) => m.run(budget), Board::OrangePiRv(m, ..) => m.run(budget), Board::OrangePi5(m, _) => m.run(budget), Board::JetsonNano(m, ..) => m.run(budget), Board::JetsonOrinNano(m, _) => m.run(budget), Board::Esp32S31(m, rx) => s31_run(m, rx, budget) }
+        match self { Board::Pi(m) => m.run(budget), Board::Pi3(m, _) => m.run(budget), Board::Tinker(m, _) => m.run(budget), Board::OrangePiOne(m, _) => m.run(budget), Board::OrangePiRv(m, ..) => m.run(budget), Board::OrangePi5(m, _) => m.run(budget), Board::JetsonNano(m, ..) => m.run(budget), Board::JetsonOrinNano(m, _) => m.run(budget), Board::Esp32S31(m, rx) => s31_run(m, rx, budget), Board::Pi5(m, _) => m.run(budget) }
     }
     fn now(&self) -> u64 {
-        match self { Board::Pi(m) => m.now, Board::Pi3(m, _) => m.now, Board::Tinker(m, _) => m.now(), Board::OrangePiOne(m, _) => m.now(), Board::OrangePiRv(m, ..) => m.now(), Board::OrangePi5(m, _) => m.now(), Board::JetsonNano(m, ..) => m.now(), Board::JetsonOrinNano(m, _) => m.now(), Board::Esp32S31(m, _) => { use esp_soc::SocBus as _; m.bus.cycles() * 25 / 8 } }
+        match self { Board::Pi(m) => m.now, Board::Pi3(m, _) => m.now, Board::Tinker(m, _) => m.now(), Board::OrangePiOne(m, _) => m.now(), Board::OrangePiRv(m, ..) => m.now(), Board::OrangePi5(m, _) => m.now(), Board::JetsonNano(m, ..) => m.now(), Board::JetsonOrinNano(m, _) => m.now(), Board::Esp32S31(m, _) => { use esp_soc::SocBus as _; m.bus.cycles() * 25 / 8 }, Board::Pi5(m, _) => m.now }
     }
     fn idle_until(&mut self, t: u64) {
-        match self { Board::Pi(m) => m.idle_until(t), Board::Pi3(m, _) => m.idle_until(t), Board::Tinker(m, _) => m.idle_until(t), Board::OrangePiOne(m, _) => m.idle_until(t), Board::OrangePiRv(m, ..) => m.idle_until(t), Board::OrangePi5(m, _) => m.idle_until(t), Board::JetsonNano(m, ..) => m.idle_until(t), Board::JetsonOrinNano(m, _) => m.idle_until(t), Board::Esp32S31(..) => {} }
+        match self { Board::Pi(m) => m.idle_until(t), Board::Pi3(m, _) => m.idle_until(t), Board::Tinker(m, _) => m.idle_until(t), Board::OrangePiOne(m, _) => m.idle_until(t), Board::OrangePiRv(m, ..) => m.idle_until(t), Board::OrangePi5(m, _) => m.idle_until(t), Board::JetsonNano(m, ..) => m.idle_until(t), Board::JetsonOrinNano(m, _) => m.idle_until(t), Board::Esp32S31(..) => {}, Board::Pi5(m, _) => m.idle_until(t) }
     }
     fn instret(&self) -> u64 {
-        match self { Board::Pi(m) => m.instret(), Board::Pi3(m, _) => m.instret(), Board::Tinker(m, _) => m.instret(), Board::OrangePiOne(m, _) => m.instret(), Board::OrangePiRv(m, ..) => m.instret(), Board::OrangePi5(m, _) => m.instret(), Board::JetsonNano(m, ..) => m.instret(), Board::JetsonOrinNano(m, _) => m.instret(), Board::Esp32S31(m, _) => m.cores.iter().map(|c| c.insn_count).sum() }
+        match self { Board::Pi(m) => m.instret(), Board::Pi3(m, _) => m.instret(), Board::Tinker(m, _) => m.instret(), Board::OrangePiOne(m, _) => m.instret(), Board::OrangePiRv(m, ..) => m.instret(), Board::OrangePi5(m, _) => m.instret(), Board::JetsonNano(m, ..) => m.instret(), Board::JetsonOrinNano(m, _) => m.instret(), Board::Esp32S31(m, _) => m.cores.iter().map(|c| c.insn_count).sum(), Board::Pi5(m, _) => m.instret() }
     }
 }
 
@@ -180,6 +203,93 @@ fn with_pi<R>(f: impl FnOnce(&mut Machine) -> R) -> Option<R> {
 /// Allocate `len` bytes the page can copy a file into (leaked until the page reloads).
 #[no_mangle]
 pub extern "C" fn sbc_alloc(len: usize) -> *mut u8 { Box::leak(vec![0u8; len].into_boxed_slice()).as_mut_ptr() }
+
+// ---- the external gateway uplink (web/worker.js bridges it to the OpenHW
+// gateway's WebSocket). The page sets a per-board mode with `sbc_net_mode`
+// before booting (0 isolated, 1 Ethernet, 2 Wi-Fi station, 3 both); the nets
+// of a machine built after that carry the flag, and `sbc_run`'s wrapper
+// pumps raw frames to the page's `sbc_net_frame` import and takes the
+// replies back. Native builds never see this code (the CLI/NAT path is
+// unchanged); the import is only called from `sbc_run`'s wrapper.
+thread_local! { static NET_MODE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
+/// Select which networks of machines built after this call use the external
+/// uplink: bit 0 the Ethernet network, bit 1 the Wi-Fi station network.
+#[no_mangle]
+pub extern "C" fn sbc_net_mode(mode: u32) { NET_MODE.with(|m| m.set(mode & 7)); }
+
+fn net_mode() -> u32 { NET_MODE.with(|m| m.get()) }
+
+/// Give `net` the external-uplink flag if `bit` is set in the page's mode;
+/// mode bit 2 (4) additionally puts it in pure-L2 gateway bridge mode.
+fn net_external(net: &mut sbc_net::net::VirtualNet, bit: u32) {
+    if net_mode() & bit != 0 { net.external = true; }
+    if net_mode() & 4 != 0 && net_mode() & bit != 0 { net.bridge = true; }
+}
+
+/// Pump one network's uplink: frames queued by the guest go to the page,
+/// frames the page (from the gateway socket) hands back are delivered.
+/// Returns how many frames were sent. Called from `sbc_run`'s wrapper.
+/// Put the CURRENT machine's networks (Pi 4 / Pi 3) into pure-L2 bridge
+/// mode to the gateway (`VirtualNet.bridge`: the gateway owns DHCP/ARP/
+/// DNS/NAT; nothing is answered locally), or take them out of it. This is
+/// for restored snapshots, whose networks are rebuilt without the
+/// host-side mode flags that `sbc_net_mode` sets on freshly built machines.
+#[no_mangle]
+pub extern "C" fn sbc_net_bridge(on: u32) {
+    let on = on != 0;
+    with(|s| match &mut s.m {
+        Board::Pi(m) => {
+            if let Some(n) = m.soc.net.as_mut() { n.external = on; n.bridge = on; }
+            if let Some(n) = m.soc.wifi_net.as_mut() { n.external = on; n.bridge = on; }
+        }
+        Board::Pi3(m, _) => {
+            if let Some(n) = m.soc.net.as_mut() { n.external = on; n.bridge = on; }
+            if let Some(n) = m.soc.wifi_net.as_mut() { n.external = on; n.bridge = on; }
+        }
+        Board::Pi5(m, _) => {
+            if let Some(n) = m.soc.net.as_mut() { n.external = on; n.bridge = on; }
+        }
+        _ => {}
+    });
+}
+
+fn pump_net(net: &mut sbc_net::net::VirtualNet) -> u32 {
+    if !net.external && !net.bridge { return 0; }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut n: u32 = 0;
+    for f in net.egress.drain(..) {
+        if f.len() > u16::MAX as usize { continue; }
+        buf.extend_from_slice(&(f.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&f);
+        n += 1;
+    }
+    // The packed egress MUST be copied into the buffer handed to the page
+    // (the import reads the guest frames from there and writes its replies
+    // back over the same area, consuming the egress first). The buffer is
+    // at least 64 KiB for replies and at least the packed egress size.
+    let mut area = vec![0u8; buf.len().max(64 * 1024)];
+    area[..buf.len()].copy_from_slice(&buf);
+    // The page may return gateway frames even when the guest sent nothing
+    // this slice (a reply to an earlier packet, an unsolicited ARP): always
+    // ask, so ingress never waits for egress.
+    // The import returns the reply BYTE count (not a frame count): the
+    // parse bound below is in bytes, so a single 342-byte DHCP reply is
+    // delivered in full instead of being truncated to its first byte.
+    let got = unsafe { sbc_net_frame(n, area.as_mut_ptr()) } as usize;
+    if got > 0 {
+        let end = got.min(area.len());
+        let mut p = 0usize;
+        while p + 2 <= end {
+            let len = u16::from_le_bytes([area[p], area[p + 1]]) as usize;
+            p += 2;
+            if len == 0 || p + len > end { break; }
+            net.external_in(&area[p..p + len]);
+            p += len;
+        }
+    }
+    n
+}
 
 // ---- xz, for SD images dropped on the page (web/worker.js). An .xz file is a series of blocks;
 // the worker parses the index at its end, and has one block at a time decoded here: on demand
@@ -248,6 +358,9 @@ pub unsafe extern "C" fn sbc_boot(ram_mb: u32, k: *const u8, klen: usize, i: *co
         format!("{} sbcemu.shell=fb", bcm2711::boot::DEFAULT_CMDLINE)
     };
     let mut m = Machine::with_cpus((ram_mb as usize) << 20, smp());
+    m.connect_network(false, false);
+    if let Some(n) = m.soc.net.as_mut() { net_external(n, 1); }
+    if let Some(n) = m.soc.wifi_net.as_mut() { net_external(n, 2); }
     if bcm2711::boot::boot_linux(&mut m, kernel, initrd, &cmdline, true).is_err() { return -1; }
     ST.with(|s| *s.borrow_mut() = Some(State::new(Board::Pi(m), Some(0.0))));
     0
@@ -262,6 +375,8 @@ pub unsafe extern "C" fn sbc_boot_sd(ram_mb: u32, sectors: f64) -> i32 {
     let mut m = Machine::with_cpus((ram_mb as usize) << 20, smp());
     m.soc.sd = bcm2711::sdhci::Sdhci::new(Some(disk));
     m.connect_network(false, false);
+    if let Some(n) = m.soc.net.as_mut() { net_external(n, 1); }
+    if let Some(n) = m.soc.wifi_net.as_mut() { net_external(n, 2); }
     add_gpu(&mut m);
     if bcm2711::boot::boot_linux(&mut m, &b.kernel, b.initramfs.as_deref(), &b.cmdline, true).is_err() { return -1; }
     ST.with(|s| *s.borrow_mut() = Some(State::new(Board::Pi(m), Some(0.0))));
@@ -286,6 +401,8 @@ fn pi3_machine(model: bcm2837::Model, ram_mb: u32, disk: Option<Box<dyn Disk>>) 
     let mut m = bcm2837::Machine::new(model, ram << 20, smp());
     m.soc.sd = bcm2837::sdhost::Sdhost::new(disk);
     m.connect_network(false, false);
+    if let Some(n) = m.soc.net.as_mut() { net_external(n, 1); }
+    if let Some(n) = m.soc.wifi_net.as_mut() { net_external(n, 2); }
     m.enable_bluetooth();
     m.soc.capture_audio = true;
     m
@@ -513,6 +630,73 @@ pub unsafe extern "C" fn sbc_boot_opi5(ram_mb: u32, k: *const u8, klen: usize, i
     0
 }
 
+/// A Raspberry Pi 5 as the CLI's `--board pi5 --net local|gateway` builds it: the RP1 Ethernet
+/// on the virtual network (external/bridge flags per `sbc_net_mode`), the card if given, no
+/// display.
+fn pi5_machine(ram_bytes: usize, disk: Option<Box<dyn Disk>>) -> bcm2712::Machine {
+    let mut m = bcm2712::Machine::new(ram_bytes, smp());
+    if disk.is_some() { m.attach_sd(disk.unwrap()); }
+    m.connect_network(false, false);
+    if let Some(n) = m.soc.net.as_mut() { net_external(n, 1); }
+    m
+}
+
+/// Start a Pi 5: its kernel directly, or from the card like the firmware (`config.txt` with
+/// its `[pi5]` sections, kernel_2712.img first, the board's device tree from the partition).
+fn pi5_boot(m: &mut bcm2712::Machine, how: &Pi5Boot) -> Result<(), String> {
+    match &how.direct {
+        Some((kernel, dtb, initrd, cmdline)) => bcm2712::boot::boot_linux(m, kernel, dtb, initrd.as_deref(), cmdline, true).map(|_| ()),
+        None => {
+            let d = m.soc.sd.disk.as_mut().ok_or("no SD card")?;
+            let (b, dtb) = bcm2712::boot::read_sd_boot(d.as_mut()).map_err(|e| format!("card: {e}"))?;
+            bcm2712::boot::boot_linux(m, &b.kernel, &dtb, b.initramfs.as_deref(), &b.cmdline, true).map(|_| ())
+        }
+    }
+}
+
+/// Raspberry Pi 5: boot an arm64 Linux `Image` with the board's stock device tree
+/// (`bcm2712-rpi-5-b.dtb`, adjusted as the firmware adjusts it) and an optional initramfs;
+/// an empty command line is the board's default (console on the debug UART). Returns 0 on success.
+///
+/// # Safety
+/// The pointers are buffers of the lengths given.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sbc_boot_pi5(ram_mb: u32, k: *const u8, klen: usize, d: *const u8, dlen: usize, i: *const u8, ilen: usize, c: *const u8, clen: usize) -> i32 {
+    let kernel = std::slice::from_raw_parts(k, klen).to_vec();
+    let dtb = std::slice::from_raw_parts(d, dlen).to_vec();
+    let initrd = (ilen > 0).then(|| std::slice::from_raw_parts(i, ilen).to_vec());
+    let cmdline = if clen > 0 { String::from_utf8_lossy(std::slice::from_raw_parts(c, clen)).into_owned() } else {
+        bcm2712::boot::DEFAULT_CMDLINE.to_string()
+    };
+    let how = Pi5Boot { direct: Some((kernel, dtb, initrd, cmdline)) };
+    let mut m = pi5_machine((ram_mb as usize) << 20, None);
+    if pi5_boot(&mut m, &how).is_err() { return -1; }
+    ST.with(|s| *s.borrow_mut() = Some(State::new(Board::Pi5(Box::new(m), how), Some(0.0))));
+    0
+}
+
+/// Boot a Raspberry Pi 5 from an SD card image of `sectors` sectors served by the page, as
+/// the firmware does (`config.txt` with its `[pi5]` sections, `cmdline.txt`,
+/// `kernel_2712.img`, `initramfs_2712`, `bcm2712-rpi-5-b.dtb`). -2: no Pi 5 boot partition
+/// on it; -1: the kernel did not start.
+///
+/// # Safety
+/// None (no pointers).
+#[no_mangle]
+pub unsafe extern "C" fn sbc_boot_pi5_sd(ram_mb: u32, sectors: f64) -> i32 {
+    let Some(disk) = WebDisk::card(sectors) else { return -2 };
+    let how = Pi5Boot { direct: None };
+    let mut m = pi5_machine((ram_mb as usize) << 20, Some(disk));
+    match pi5_boot(&mut m, &how) {
+        Ok(()) => {}
+        Err(e) if e.starts_with("card: ") => return -2,
+        Err(_) => return -1,
+    }
+    ST.with(|s| *s.borrow_mut() = Some(State::new(Board::Pi5(Box::new(m), how), Some(0.0))));
+    0
+}
+
 /// A Jetson Nano as the CLI's `--board jetson-nano --net local` builds it, with the first `sbc_smp`
 /// cores and the HDMI monitor of `sbc_kms`.
 fn nano_machine(ram_bytes: usize, unix: f64) -> Option<tegra210::Machine> {
@@ -691,10 +875,10 @@ fn s31_run(m: &mut esp32s31::Machine, rx: &mut std::collections::VecDeque<u8>, b
 
 /// Which board is running: 0 none, 1 the Pi 4, 2 the Tinker Board, 3 the Orange Pi One, 4 the
 /// Orange Pi RV, 5 the Orange Pi 5, 6 the ESP32-S31, 7 the Jetson Nano, 8 the Jetson Orin Nano,
-/// 9 the Raspberry Pi 3, 10 the VisionFive 2.
+/// 9 the Raspberry Pi 3, 10 the VisionFive 2, 11 the Raspberry Pi 5.
 #[no_mangle]
 pub extern "C" fn sbc_board() -> u32 {
-    with(|s| match s.m { Board::Pi(_) => 1, Board::Pi3(..) => 9, Board::Tinker(..) => 2, Board::OrangePiOne(..) => 3, Board::OrangePiRv(ref m, ..) => if m.soc.board == starfive_jh7110::Board::VisionFive2 { 10 } else { 4 }, Board::OrangePi5(..) => 5, Board::Esp32S31(..) => 6, Board::JetsonNano(..) => 7, Board::JetsonOrinNano(..) => 8 }).unwrap_or(0)
+    with(|s| match s.m { Board::Pi(_) => 1, Board::Pi3(..) => 9, Board::Tinker(..) => 2, Board::OrangePiOne(..) => 3, Board::OrangePiRv(ref m, ..) => if m.soc.board == starfive_jh7110::Board::VisionFive2 { 10 } else { 4 }, Board::OrangePi5(..) => 5, Board::Esp32S31(..) => 6, Board::JetsonNano(..) => 7, Board::JetsonOrinNano(..) => 8, Board::Pi5(..) => 11 }).unwrap_or(0)
 }
 
 /// Turn the Jetson Nano's shader JIT on (1) or off (0) (maxwell-shader/src/jit); returns whether
@@ -861,6 +1045,7 @@ pub extern "C" fn sbc_jit(on: u32) -> u32 {
         Board::OrangePi5(m, _) => if on != 0 { m.enable_jit() as u32 } else { for c in &mut m.cpus { c.jit = None; } 0 },
         Board::JetsonOrinNano(m, _) => m.set_jit(on != 0) as u32,
         Board::JetsonNano(m, ..) => if on != 0 { m.enable_jit() as u32 } else { for c in &mut m.cpus { c.jit = None; } 0 },
+        Board::Pi5(m, _) => if on != 0 { m.enable_jit() as u32 } else { m.disable_jit(); 0 },
         Board::Esp32S31(m, _) => { for c in &mut m.cores { c.blocks.jit_on = on != 0 && riscv_rv32::jit::AVAILABLE; } (on != 0 && riscv_rv32::jit::AVAILABLE) as u32 }
     }).unwrap_or(0)
 }
@@ -890,6 +1075,7 @@ pub extern "C" fn sbc_jit_hot(n: u32) {
         Board::OrangePi5(m, _) => for c in &mut m.cpus { if let Some(j) = c.jit.as_deref_mut() { j.hot = n.max(1); } },
         Board::JetsonOrinNano(m, _) => for c in &mut m.cpus { if let Some(j) = c.jit.as_deref_mut() { j.hot = n.max(1); } },
         Board::JetsonNano(m, ..) => for c in &mut m.cpus { if let Some(j) = c.jit.as_deref_mut() { j.hot = n.max(1); } },
+        Board::Pi5(m, _) => for c in &mut m.cpus { if let Some(j) = c.jit.as_deref_mut() { j.hot = n.max(1); } },
         Board::Esp32S31(m, _) => for c in &mut m.cores { c.blocks.jit_hot = n.clamp(1, u16::MAX as u32) as u16; },
     });
 }
@@ -926,6 +1112,7 @@ pub extern "C" fn sbc_jit_blocks() -> f64 {
         Board::OrangePi5(m, _) => m.cpus.iter().filter_map(|c| c.jit.as_ref()).map(|j| j.compiled as f64).sum(),
         Board::JetsonOrinNano(m, _) => m.cpus.iter().filter_map(|c| c.jit.as_ref()).map(|j| j.compiled as f64).sum(),
         Board::JetsonNano(m, ..) => m.cpus.iter().filter_map(|c| c.jit.as_ref()).map(|j| j.compiled as f64).sum(),
+        Board::Pi5(m, _) => m.cpus.iter().filter_map(|c| c.jit.as_ref()).map(|j| j.compiled as f64).sum(),
         Board::Esp32S31(m, _) => m.cores.iter().map(|c| c.blocks.compiled as f64).sum(),
     }).unwrap_or(0.0)
 }
@@ -939,6 +1126,7 @@ pub extern "C" fn sbc_key(usage: u32, down: u32) {
         Board::OrangePiRv(m, ..) => m.soc.usb.kbd.key(usage as u8, down != 0),
         Board::OrangePi5(m, _) => { m.soc.usb.kbd.key(usage as u8, down != 0); m.soc.dirty = true; }
         Board::JetsonNano(m, ..) => { m.soc.usb.kbd.key(usage as u8, down != 0); m.soc.dirty = true; }
+        Board::Pi5(m, _) => { m.soc.pcie.rp1.usb[0].devs.kbd.key(usage as u8, down != 0); m.soc.dirty = true; }
         _ => {}
     });
 }
@@ -953,6 +1141,7 @@ pub extern "C" fn sbc_pointer(buttons: u32, x: u32, y: u32, wheel: i32) {
         Board::OrangePiRv(m, ..) => m.soc.usb.tablet.pointer(b, x, y, w),
         Board::OrangePi5(m, _) => { m.soc.usb.tablet.pointer(b, x, y, w); m.soc.dirty = true; }
         Board::JetsonNano(m, ..) => { m.soc.usb.tablet.pointer(b, x, y, w); m.soc.dirty = true; }
+        Board::Pi5(m, _) => { m.soc.pcie.rp1.usb[1].devs.tablet.pointer(b, x, y, w); m.soc.dirty = true; }
         _ => {}
     });
 }
@@ -987,6 +1176,7 @@ pub extern "C" fn sbc_type(b: u32) {
         Board::OrangePiRv(m, ..) => m.soc.usb.kbd.type_byte(b as u8),
         Board::OrangePi5(m, _) => { m.soc.usb.kbd.type_byte(b as u8); m.soc.dirty = true; }
         Board::JetsonNano(m, ..) => { m.soc.usb.kbd.type_byte(b as u8); m.soc.dirty = true; }
+        Board::Pi5(m, _) => { m.soc.pcie.rp1.usb[0].devs.kbd.type_byte(b as u8); m.soc.dirty = true; }
         _ => {}
     });
 }
@@ -997,6 +1187,25 @@ pub extern "C" fn sbc_type(b: u32) {
 pub extern "C" fn sbc_run(budget: f64, wall_ns: f64) -> i32 {
     with(|s| {
         if s.stop.is_some() { return 2; }
+        // External gateway uplink: collect this slice's raw frames (and the
+        // replies the page has from the gateway socket) before running, so a
+        // reply already received is in the guest on this very slice.
+        let mut sent = 0u32;
+        match &mut s.m {
+            Board::Pi(m) => {
+                if let Some(n) = m.soc.net.as_mut() { sent += pump_net(n); }
+                if let Some(n) = m.soc.wifi_net.as_mut() { sent += pump_net(n); }
+            }
+            Board::Pi3(m, _) => {
+                if let Some(n) = m.soc.net.as_mut() { sent += pump_net(n); }
+                if let Some(n) = m.soc.wifi_net.as_mut() { sent += pump_net(n); }
+            }
+            Board::Pi5(m, _) => {
+                if let Some(n) = m.soc.net.as_mut() { sent += pump_net(n); }
+            }
+            _ => {}
+        }
+        let _ = sent;
         let off = *s.wall_offset.get_or_insert(s.m.now() as f64 - wall_ns);
         let wall = (wall_ns + off).max(0.0) as u64;
         let end = s.m.instret() + budget as u64;
@@ -1027,6 +1236,7 @@ pub extern "C" fn sbc_run(budget: f64, wall_ns: f64) -> i32 {
                         Board::OrangePi5(old, how) => opi5_restart(old, how),
                         Board::JetsonNano(old, how, unix) => nano_restart(old, how, *unix),
                         Board::JetsonOrinNano(old, how) => orin_restart(old, how),
+                        Board::Pi5(old, how) => pi5_restart(old, how),
                         Board::Esp32S31(..) => None,
                     };
                     match restarted {
@@ -1049,6 +1259,9 @@ fn pi_restart(old: &mut Machine) -> Option<Machine> {
     let b = bcm2711::boot::read_sd_boot(d.as_mut()).ok()?;
     let mut m = Machine::with_cpus(old.soc.ram.len(), smp());
     m.soc.sd = bcm2711::sdhci::Sdhci::new(Some(d));
+    m.connect_network(false, false);
+    if let Some(n) = m.soc.net.as_mut() { net_external(n, 1); }
+    if let Some(n) = m.soc.wifi_net.as_mut() { net_external(n, 2); }
     add_gpu(&mut m);
     bcm2711::boot::boot_linux(&mut m, &b.kernel, b.initramfs.as_deref(), &b.cmdline, true).ok()?;
     Some(m)
@@ -1093,6 +1306,26 @@ fn opi5_restart(old: &rk3588::Machine, how: &mut Opi5Boot) -> Option<Board> {
     rk3588::boot::boot_linux(&mut m, &kernel, initrd.as_deref(), &cmdline).ok()?;
     if old.cpus.iter().any(|c| c.jit.is_some()) { m.enable_jit(); }
     Some(Board::OrangePi5(Box::new(m), (kernel, initrd, cmdline)))
+}
+
+/// Start a Raspberry Pi 5 again the way it was started, with the same card (after `reboot`).
+fn pi5_restart(old: &mut bcm2712::Machine, how: &mut Pi5Boot) -> Option<Board> {
+    let jit = old.cpus.iter().any(|c| c.jit.is_some());
+    // The old JIT's compiled blocks go first, so the page frees their function-table
+    // slots and the new machine reuses them instead of holding both sets of modules
+    // (and growing the table on every reboot).
+    if jit { for c in &mut old.cpus { if let Some(j) = c.jit.as_deref_mut() { j.flush(); } } }
+    let disk = old.soc.sd.disk.take();
+    // The old RAM goes first, as the Nano's (`nano_restart`): a reboot needs one guest
+    // RAM, not two (wasm32 memory stops at 4 GiB, and holding both peaked at ~2 GiB
+    // here); if the new machine fails, the board stops (the Pi 5 has no display for
+    // the page to render from the old RAM).
+    let ram = std::mem::take(&mut old.soc.ram).len();
+    let mut m = pi5_machine(ram, disk);
+    let how = Pi5Boot { direct: how.direct.take() };
+    pi5_boot(&mut m, &how).ok()?;
+    if jit { m.enable_jit(); }
+    Some(Board::Pi5(Box::new(m), how))
 }
 
 /// Start a Jetson Nano again from what it was booted with (after `reboot`).
@@ -1155,6 +1388,7 @@ pub extern "C" fn sbc_uart_in(b: u32) {
         Board::OrangePi5(m, _) => { m.serial_input(b as u8); }
         Board::JetsonOrinNano(m, _) => { m.serial_input(b as u8); }
         Board::JetsonNano(m, ..) => { m.serial_input(b as u8); }
+        Board::Pi5(m, _) => { m.serial_input(b as u8); }
         Board::Esp32S31(_, rx) => rx.push_back(b as u8),
     });
 }
@@ -1170,6 +1404,7 @@ pub extern "C" fn sbc_uart_room() -> i32 {
         Board::OrangePi5(m, _) => m.soc.uart.rx_room() as i32,
         Board::JetsonOrinNano(m, _) => m.serial_room() as i32,
         Board::JetsonNano(m, ..) => m.soc.uart.rx_room() as i32,
+        Board::Pi5(m, _) => m.soc.uart.rx_room() as i32,
         Board::Esp32S31(_, rx) => (rx.len() < 64) as i32,
     }).unwrap_or(0)
 }
@@ -1187,6 +1422,7 @@ pub extern "C" fn sbc_uart_take() -> usize {
             Board::OrangePi5(m, _) => std::mem::take(&mut m.soc.uart.out),
             Board::JetsonOrinNano(m, _) => m.take_serial_output(),
             Board::JetsonNano(m, ..) => std::mem::take(&mut m.soc.uart.out),
+            Board::Pi5(m, _) => m.take_serial_output(),
             Board::Esp32S31(m, _) => std::mem::take(&mut m.console.uart0),
         };
         s.uart.len()
@@ -1208,6 +1444,7 @@ pub extern "C" fn sbc_fb_render() -> *const u8 {
             Board::OrangePi5(m, _) => m.soc.render(&mut s.fb),
             Board::JetsonOrinNano(m, _) => m.render(&mut s.fb),
             Board::JetsonNano(m, ..) => m.render(&mut s.fb),
+            Board::Pi5(m, _) => m.soc.render(&mut s.fb),
             Board::Esp32S31(..) => None,
         };
         match size {
@@ -1248,6 +1485,7 @@ pub extern "C" fn sbc_stop_pc() -> f64 {
             Board::OrangePi5(m, _) => m.cpu().pc as f64,
             Board::JetsonOrinNano(m, _) => m.cpus[m.current_core()].pc as f64,
             Board::JetsonNano(m, ..) => m.cpu().pc as f64,
+            Board::Pi5(m, _) => m.cpu().pc as f64,
             Board::Esp32S31(m, _) => m.cores[0].pc as f64,
         },
     }).unwrap_or(0.0)
@@ -1274,6 +1512,112 @@ pub extern "C" fn sbc_set_sensor(kind: u32, v: f64) {
 /// MCP3008 channel input voltage.
 #[no_mangle]
 pub extern "C" fn sbc_set_adc(ch: u32, volts: f64) { with_pi(|m| { if ch < 8 { m.soc.spi.adc.volts[ch as usize] = volts; } }); }
+
+// ---- generic host-device bridge (additive; stock Pi behaviour is unchanged when unused) ----
+
+thread_local! {
+    static I2C_CAPTURE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static SPI_CAPTURE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static GPIO_EDGES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Install reply bytes for an arbitrary I2C address on BSC I2C1 (`bus` is
+/// reserved for future controllers; only the Pi's I2C1 is modelled today).
+/// Reads stream these bytes; writes set the pointer and are captured.
+#[no_mangle]
+pub unsafe extern "C" fn sbc_i2c_reply(bus: u32, addr: u32, ptr: *const u8, len: usize) {
+    if bus != 1 { return; }
+    let data = std::slice::from_raw_parts(ptr, len);
+    with_pi(|m| m.soc.i2c.host_reply((addr & 0x7f) as u8, data));
+}
+
+/// Drain guest I2C writes as [addr:u8][len:u16 LE][bytes...] records.
+#[no_mangle]
+pub extern "C" fn sbc_i2c_take() -> usize {
+    I2C_CAPTURE.with(|buf| {
+        let mut out = Vec::new();
+        with_pi(|m| {
+            for (addr, bytes) in m.soc.i2c.take_writes() {
+                out.push(addr);
+                out.extend_from_slice(&(bytes.len().min(0xffff) as u16).to_le_bytes());
+                out.extend_from_slice(&bytes[..bytes.len().min(0xffff)]);
+            }
+        });
+        let n = out.len();
+        *buf.borrow_mut() = out;
+        n
+    })
+}
+#[no_mangle]
+pub extern "C" fn sbc_i2c_ptr() -> *const u8 { I2C_CAPTURE.with(|b| b.borrow().as_ptr()) }
+
+/// Install generic SPI0 CE0 reply bytes (cycled) and capture guest writes.
+#[no_mangle]
+pub unsafe extern "C" fn sbc_spi_reply(ptr: *const u8, len: usize) {
+    let data = std::slice::from_raw_parts(ptr, len);
+    with_pi(|m| m.soc.spi.host_reply(data));
+}
+
+/// Drain guest CE0 transactions as [len:u16 LE][bytes...] records.
+#[no_mangle]
+pub extern "C" fn sbc_spi_take() -> usize {
+    SPI_CAPTURE.with(|buf| {
+        let mut out = Vec::new();
+        with_pi(|m| {
+            for bytes in m.soc.spi.take_captures() {
+                out.extend_from_slice(&(bytes.len().min(0xffff) as u16).to_le_bytes());
+                out.extend_from_slice(&bytes[..bytes.len().min(0xffff)]);
+            }
+        });
+        let n = out.len();
+        *buf.borrow_mut() = out;
+        n
+    })
+}
+#[no_mangle]
+pub extern "C" fn sbc_spi_ptr() -> *const u8 { SPI_CAPTURE.with(|b| b.borrow().as_ptr()) }
+
+/// Timestamped GPIO edges (9 bytes each: u64 ns + u8 level) for protocol
+/// timing (PWM, 1-Wire, DHT) on the host side.
+#[no_mangle]
+pub extern "C" fn sbc_gpio_edges_take(pin: u32) -> usize {
+    GPIO_EDGES.with(|buf| {
+        let mut out = Vec::new();
+        with_pi(|m| {
+            for e in m.soc.gpio.events.iter().filter(|e| e.pin as u32 == pin) {
+                out.extend_from_slice(&e.time_ns.to_le_bytes());
+                out.push(e.level as u8);
+            }
+        });
+        let n = out.len();
+        *buf.borrow_mut() = out;
+        n
+    })
+}
+#[no_mangle]
+pub extern "C" fn sbc_gpio_edges_ptr() -> *const u8 { GPIO_EDGES.with(|b| b.borrow().as_ptr()) }
+
+/// Batched UART input (one call per byte would cross wasm too often).
+#[no_mangle]
+pub unsafe extern "C" fn sbc_uart_inject(ptr: *const u8, len: usize) {
+    let data = std::slice::from_raw_parts(ptr, len);
+    // Batch form of sbc_uart_in, dispatched per board like the byte path.
+    // (Previously Pi4-only via with_pi: every other board — Pi3 included —
+    // silently dropped batch-injected bytes, which is exactly the path
+    // browser runners prefer when sbc_uart_inject exists.)
+    with(|s| match &mut s.m {
+        Board::Pi(m) => { for &b in data { if m.soc.uart.rx_room() { m.soc.uart.push_rx(b); m.soc.dirty = true; } } }
+        Board::Pi3(m, _) => { for &b in data { m.serial_input(b); } }
+        Board::Tinker(m, _) => { for &b in data { m.serial_input(b); } }
+        Board::OrangePiOne(m, _) => { for &b in data { m.serial_input(b); } }
+        Board::OrangePiRv(m, ..) => { for &b in data { m.serial_input(b); } }
+        Board::OrangePi5(m, _) => { for &b in data { m.serial_input(b); } }
+        Board::JetsonNano(m, ..) => { for &b in data { m.serial_input(b); } }
+        Board::JetsonOrinNano(m, _) => { for &b in data { m.serial_input(b); } }
+        Board::Pi5(m, _) => { for &b in data { m.serial_input(b); } }
+        Board::Esp32S31(_, rx) => { for &b in data { rx.push_back(b); } }
+    });
+}
 
 /// Self-test for the JIT: run `len` bytes of A64 code at 0x1000 in a 1 MiB RAM (x1 = 0x80000
 /// as a data pointer) until `brk`, with the JIT compiling on first use (`jit` = 1) or not.

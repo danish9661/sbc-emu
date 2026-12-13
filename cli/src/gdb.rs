@@ -267,6 +267,7 @@ macro_rules! a32_target {
     };
 }
 a32_target!(allwinner_h3::Machine);
+a32_target!(bcm2837::pi1::Machine2835);
 a32_target!(rockchip_rk3288::Machine);
 
 // ---------------------------------------------------------------- RISC-V

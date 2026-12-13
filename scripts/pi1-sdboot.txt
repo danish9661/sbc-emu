@@ -1,0 +1,18 @@
+# Pi 1 (BCM2835) firmware-style SD boot cell: --sd with NO --kernel boots
+# the card's own kernel.img + initramfs, picked by the emulator as the
+# model's firmware picks them (config.txt: kernel=kernel.img, the
+# initramfs line; cmdline.txt: the PL011 console), then the guest mounts
+# the same card and reads the marker.
+#   sbc-emu run --board pi1b --model zerow --sd cache/pi1/pi1-sd.img \
+#     --net none --script scripts/pi1-sdboot.txt --timeout 600
+wait-serial busybox shell
+serial echo CELL_SDBOOT_START; uname -r; ls -l /dev/mmcblk* 2>&1; dmesg | grep -i -E 'sdhost|mmc0|mmcblk0'; echo CELL_SDBOOT_END\r
+wait-serial CELL_SDBOOT_END
+serial mkdir -p /mnt/sd 2>/dev/null; mount -t vfat /dev/mmcblk0p1 /mnt/sd; echo MOUNT_RC=$?; ls -l /mnt/sd; echo LS_END\r
+wait-serial LS_END
+serial cat /mnt/sd/MARKER.TXT; echo CAT_END; cat /mnt/sd/cmdline.txt; echo CMDLINE_END\r
+wait-serial PI1_SD_MARKER_42
+wait-serial CMDLINE_END
+serial umount /mnt/sd; echo UMOUNT_RC=$?; echo $(uname -r) PI1SDBOOT_OK_$((40+2))\r
+wait-serial PI1SDBOOT_OK_42
+quit

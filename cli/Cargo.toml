@@ -12,6 +12,7 @@ bcm2837 = { path = "../bcm2837" }
 bcm2712 = { path = "../bcm2712" }
 v3d = { path = "../v3d" }
 sbc-machine = { path = "../sbc-machine" }
+sbc-net = { path = "../sbc-net" }
 rk3588 = { path = "../rk3588" }
 peripherals = { path = "../peripherals" }
 allwinner-h3 = { path = "../allwinner-h3" }

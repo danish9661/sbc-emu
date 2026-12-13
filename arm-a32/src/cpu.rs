@@ -658,6 +658,12 @@ impl Cpu {
     pub(crate) fn execute(&mut self, bus: &mut dyn Bus, pc: u64, insn: u32) -> Result<(), Trap> {
         let unimplemented = || Trap::Unimplemented(pc, insn);
         if insn >> 28 == 15 {
+            // SETEND (0xF1010000 | E<<9): this model is LE-only; the
+            // endian-swap dance in libc memcpy is result-neutral as a
+            // no-op (byte copies stay byte copies). ARMv6 kernels emit it.
+            if insn & 0xffff_fdff == 0xf101_0000 {
+                return Ok(());
+            }
             if let Some(result) = self.execute_neon(bus, pc, insn) {
                 return result;
             }
@@ -1185,7 +1191,11 @@ impl Cpu {
                     (0, 5, 0, 1) => self.ifsr = value,
                     (0, 6, 0, 0) => self.dfar = value,
                     (0, 6, 0, 2) => self.ifar = value,
-                    (0, 7, 1 | 5 | 6 | 10 | 11 | 14, _) => {}
+                    // Cache/TLB maintenance (all of CP15 c7 writes) is a no-op in this
+                    // functional model (no caches are modelled). ARMv6 (ARM1176)
+                    // kernels use c7 encodings beyond the ARMv7 set above
+                    // (e.g. c7,c15), which previously took the UNDEFINED path.
+                    (0, 7, _, _) => {}
                     // Inner-shareable TLB maintenance (c8, c3) applies to every core: the
                     // machine flushes the other cores' TLBs when it sees `tlb_broadcast`.
                     // by MVA (TLBIMVA, TLBIMVAA): this page only
@@ -1224,7 +1234,7 @@ impl Cpu {
                     (0, 14, 3, 1) => self.cntv_ctl = value & 3,
                     (0, 1, 1, 0..=2) => {}         // secure configuration: no TrustZone model
                     (0, 9, 12..=14, _) => {}       // PMU writes ignored
-                    (0, 7, 0, 4) | (0, 7, 13, 1) => {} // legacy WFI/prefetch encodings
+                    // (legacy WFI/prefetch c7 encodings are covered by the c7 NOP above)
                     (2, 0, 0, 0) => self.csselr = value & 0xf,
                     // PL1 only: UNDEFINED from user mode, as on hardware.
                     (0, 15, 0, 1) if self.model.c15_diagnostic && self.cpsr & 0x1f != MODE_USR => self.diagnostic = value,

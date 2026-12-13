@@ -32,6 +32,25 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     let gpio_log = args.iter().any(|a| a == "--gpio-log");
     let fast_time = crate::pacing::fast_time(args);
     let net_mode = arg(args, "--net").unwrap_or("nat");
+    // --net gateway[:ws://…] / --gateway-url URL / SBC_GW_URL: bridge the
+    // Ethernet port, raw, to the OpenHW gateway (its own session room);
+    // --mac AA:BB:…: per-run guest MAC in the generated DTB (distinct
+    // gateway DHCP leases for concurrent guests).
+    let gateway_url: Option<String> = if net_mode == "gateway" || net_mode.starts_with("gateway:") || net_mode.starts_with("gateway=") {
+        let inline = net_mode.strip_prefix("gateway:").or_else(|| net_mode.strip_prefix("gateway=")).filter(|s| s.starts_with("ws://"));
+        Some(inline.map(str::to_string)
+            .or_else(|| arg(args, "--gateway-url").map(str::to_string))
+            .or_else(|| std::env::var("SBC_GW_URL").ok())
+            .unwrap_or_else(|| "ws://127.0.0.1:5030/api/network-gateway".to_string()))
+    } else { None };
+    if let Some(spec) = arg(args, "--mac") {
+        let parts: Option<Vec<u8>> = spec.split(':').map(|p| u8::from_str_radix(p, 16).ok()).collect::<Option<Vec<_>>>()
+            .filter(|v| v.len() == 6);
+        match parts {
+            Some(v) => bcm2711::set_eth_mac(v.try_into().unwrap()),
+            None => { eprintln!("--mac {spec}: expected AA:BB:CC:DD:EE:FF"); return ExitCode::FAILURE; }
+        }
+    }
     let usb_input = arg(args, "--input") == Some("usb");
     let mut gdb = match arg(args, "--gdb").map(|p| p.trim_start_matches("tcp::").parse::<u16>()) {
         Some(Ok(port)) => match gdb::Gdb::listen(port) { Ok(g) => Some(g), Err(e) => { eprintln!("--gdb {port}: {e}"); return ExitCode::FAILURE } },
@@ -128,7 +147,15 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         }
         if std::env::var("SBC_JIT_VERIFY").is_ok_and(|v| v == "1") { if let Some(j) = m.jit_mut() { j.verify = true; } }
         if std::env::var("SBC_JIT_PROFILE").is_ok_and(|v| v == "1") { arm_a64::jit::PROFILE.store(true, std::sync::atomic::Ordering::Relaxed); }
-        match net_mode { "none" => {}, "local" => m.connect_network(false, trace_net), _ => m.connect_network(true, trace_net) }
+        match net_mode {
+            "none" => {},
+            "local" => m.connect_network(false, trace_net),
+            _ if gateway_url.is_some() => {
+                m.connect_network(false, trace_net);
+                if let Some(n) = m.soc.net.as_mut() { n.external = true; n.bridge = true; }
+            }
+            _ => m.connect_network(true, trace_net),
+        }
         // --hostfwd tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT (QEMU's syntax), repeatable
         for (i, a) in args.iter().enumerate() {
             if a != "--hostfwd" { continue; }
@@ -144,6 +171,15 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         bcm2711::boot::boot_linux(&mut m, &k, i.as_deref(), &c, display)?;
         Ok(m)
     };
+    // Gateway bridge (before power-on so the first guest frame can leave):
+    // unreachable gateway = a logged, non-fatal "no network" run.
+    let mut gateway: Option<crate::gateway_bridge::GatewayBridge> = match &gateway_url {
+        Some(url) => match crate::gateway_bridge::GatewayBridge::connect(url) {
+            Ok(b) => { eprintln!("[gateway] bridged to {url}?sessionId={} (remote DHCP/DNS/NAT)", b.session_id); Some(b) }
+            Err(e) => { eprintln!("[gateway] unavailable ({e}): guest network stays down, emulator continues"); None }
+        },
+        None => None,
+    };
     let mut m = match power_on(disk, usb_drive) { Ok(m) => m, Err(e) => { eprintln!("boot: {e}"); return ExitCode::FAILURE } };
     let mut clock_offset = Duration::ZERO;
     if let Some(p) = arg(args, "--restore") {
@@ -158,6 +194,14 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             let soc = &mut m.soc;
             if let Some(k) = soc.pcie.xhci.plug(dev, &mut soc.ram, &mut soc.devs) { eprintln!("[sbc-emu] {name} plugged into port {k}"); }
         }
+    }
+
+    // A restored snapshot's network is rebuilt without the host-side bridge
+    // flags (they are skipped state): re-apply them if the bridge is live,
+    // and make sure a dead/absent bridge leaves the guest cleanly isolated.
+    if gateway_url.is_some() {
+        let live = gateway.as_ref().is_some_and(|b| b.is_alive());
+        if let Some(n) = m.soc.net.as_mut() { n.bridge = live; n.external = live; }
     }
 
     // console input: a thread forwards stdin bytes
@@ -362,6 +406,16 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             continue;
         }
         let mut stop = if std::mem::take(&mut reset_req) { Stop::Reset } else if let Some(stop) = owed.take() { stop } else { HostMachine::Pi4(&mut m).run(budget) };
+        // Gateway uplink slice: guest egress frames out, gateway replies in.
+        // On first noticing a dead gateway, drop the bridge flags so the
+        // guest fails promptly (local RSTs/timeouts) instead of hanging.
+        if let Some(b) = gateway.as_mut() {
+            let dead = match m.soc.net.as_mut() { Some(n) => b.pump(n), None => false };
+            if dead {
+                eprintln!("\r[gateway] connection lost: guest network is down (emulator continues)\r");
+                if let Some(n) = m.soc.net.as_mut() { n.bridge = false; n.external = false; n.egress.clear(); }
+            }
+        }
         // a debugger looks at breakpoints and at stops that would end the run
         if let Some(g) = gdb.as_mut().filter(|g| g.connected()) {
             let hit = g.stop_signal(&stop, 0);
@@ -417,6 +471,10 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
                 let u = m.soc.devs.storage.take().map(|s| s.disk);
                 if let Some(n) = m.soc.net.as_mut() { n.nat = None; } // free forwarded host ports
                 m = match power_on(d, u) { Ok(m) => m, Err(e) => { eprintln!("reboot: {e}"); break Stop::Reset } };
+                if gateway_url.is_some() {
+                    let live = gateway.as_ref().is_some_and(|b| b.is_alive());
+                    if let Some(n) = m.soc.net.as_mut() { n.bridge = live; n.external = live; }
+                }
                 if let Some(g) = gdb.as_ref() { g.rearm(&mut m); }
                 owed = None; // it was the old machine's
             }

@@ -50,6 +50,14 @@ if [ -f cache/orangepi5/Image.gz ]; then
   mkdir -p web/assets/orangepi5
   cp cache/orangepi5/Image.gz cache/orangepi5/initramfs.cpio.gz web/assets/orangepi5/
 fi
+# the Raspberry Pi 5's demo (scripts/pi5-kernel.txt: the stock kernel_2712.img gunzipped, its
+# bcm2712-rpi-5-b.dtb and a mkinitramfs --board pi5 initramfs in cache/pi5) for web/worker.js os pi5
+if [ -f cache/pi5/Image ]; then
+  mkdir -p web/assets/pi5
+  gzip -9n -c cache/pi5/Image > web/assets/pi5/Image.gz
+  cp cache/pi5/bcm2712-rpi-5-b.dtb web/assets/pi5/
+  cp cache/pi5/initramfs.cpio web/assets/pi5/initramfs.cpio.gz
+fi
 # the Jetson Nano's demo (scripts/jetson-nano-debian-fixture.sh) for web/board.html?b=jetson-nano
 if [ -f cache/jetson-nano/debian/initramfs.cpio.gz ]; then
   mkdir -p web/assets/jetson-nano

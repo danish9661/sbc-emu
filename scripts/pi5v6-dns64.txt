@@ -1,0 +1,17 @@
+# Pi 5 DNS64 via gateway resolver (round 7, worker P).
+# Same guest bytes as scripts/pi5v6-slaac.txt. Fresh gateway per
+# cell => room ULA fd00:10::/64, DNS64 at fd00:10::1. Point
+# resolv.conf at the DNS64 resolver and look up an AAAA. example.com
+# publishes a real AAAA, which DNS64 passes through; api.github.com
+# is A-only, so its AAAA must come back synthesized as
+# 64:ff9b::<a.b.c.d> (the DNS64 proof).
+wait-serial SBCNET_READY
+sleep 3
+serial cat /tmp/lease; cat /proc/net/if_inet6; echo DONE1-$((6*7))\n
+wait-serial DONE1-42
+sleep 8
+serial cp /etc/resolv.conf /tmp/resolv.v4; echo nameserver fd00:10::1 > /etc/resolv.conf; nslookup example.com; echo NS6_RC=$?; echo DONE2-$((6*7))\n
+wait-serial DONE2-42
+serial nslookup api.github.com; echo NS6SYN_RC=$?; echo DONE3-$((6*7))\n
+wait-serial DONE3-42
+quit

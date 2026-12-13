@@ -1,0 +1,14 @@
+# Pi 1 snapshot restore cell (run B of the pair; run A is
+# scripts/pi1-snap-save.txt):
+#   sbc-emu run --board pi1b --model zerow --kernel cache/pi1/kernel.img \
+#     --initrd cache/pi1/pi1-initramfs-modules.cpio --net none \
+#     --restore cache/pi1/pi1-snap.snap \
+#     --script scripts/pi1-snap-restore.txt --timeout 600
+# No banner wait: a resumed shell does not reprint it. X=41 was set in
+# run A before the snapshot; RESTORED_42 proves the same shell process
+# (its memory) came back, not a fresh boot.
+serial echo CELL_SNAP_RESTORE; echo X_IS=$X; echo RESTORED_$((X+1))\r
+wait-serial RESTORED_42
+serial echo $(uname -r) PI1SNAP_OK_$((40+2))\r
+wait-serial PI1SNAP_OK_42
+quit

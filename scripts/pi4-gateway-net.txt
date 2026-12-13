@@ -1,0 +1,31 @@
+# Pi 4 guest internet (v4+v6+HTTPS) through the OpenHW unified gateway.
+# Guest bytes come from scripts/pi4-gateway-fixture.sh (IPv6-built-in
+# kernel + initramfs with /udhcpc.script, CA bundle, OpenSSL, httpsget):
+#   sh scripts/pi4-gateway-fixture.sh
+#   GATEWAY_PORT=5109 ./openhw-gw        (in openhw-unified-gateway/)
+#   sbc-emu run --kernel cache/pi4-gateway/Image \
+#     --initrd cache/pi4-gateway/initramfs-gateway.cpio --shell serial \
+#     --smp 1 --no-display --net gateway \
+#     --gateway-url ws://127.0.0.1:5109/api/network-gateway \
+#     --mac 02:5b:c0:00:00:01 --script scripts/pi4-gateway-net.txt
+# The fd00:10::1 names below is the first isolated room's ULA on a fresh
+# gateway (per-session prefixes stride with each new sbc- room). Markers
+# are computed so the echoed command line does not match the waits.
+wait-serial SBCNET_READY
+sleep 3
+serial udhcpc -i eth0 -n -q -t 10 -T 3 -s /udhcpc.script; echo UDHCPC_RC=$?; cat /tmp/lease; cat /etc/resolv.conf; ifconfig eth0; route -n; echo DONE1-$((6*7))\n
+wait-serial DONE1-42
+sleep 8
+serial cat /proc/net/if_inet6; cat /proc/net/ipv6_route; echo DONE2-$((6*7))\n
+wait-serial DONE2-42
+serial ping6 -c 2 -W 3 fe80::1; echo P6LL_RC=$?; ping6 -c 2 -W 3 fd00:10::1; echo P6ULA_RC=$?; echo DONE3-$((6*7))\n
+wait-serial DONE3-42
+serial cp /etc/resolv.conf /tmp/resolv.v4; echo nameserver fd00:10::1 > /etc/resolv.conf; nslookup example.com; echo NS6_RC=$?; echo DONE4-$((6*7))\n
+wait-serial DONE4-42
+serial wget -qO /tmp/ex.html http://example.com/; echo WGET_RC=$?; wc -c /tmp/ex.html; head -c 200 /tmp/ex.html; echo; echo DONE5-$((6*7))\n
+wait-serial DONE5-42
+serial httpsget example.com > /tmp/body 2>/tmp/err; echo HTTPS_RC=$?; grep -E 'Verify return code' /tmp/body /tmp/err; grep -m1 'HTTP/1' /tmp/body; wc -c /tmp/body; echo DONE6-$((6*7))\n
+wait-serial DONE6-42
+serial ping6 -c 2 -W 3 64:ff9b::101:101; echo P6NAT_RC=$?; echo DONE7-$((6*7))\n
+wait-serial DONE7-42
+quit

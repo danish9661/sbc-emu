@@ -1,0 +1,27 @@
+# Pi 5 IPv6 SLAAC via gateway RA (round 7, worker P).
+# Guest bytes: Pi 4 IPv6 fixture kernel (cache/pi4-gateway/Image,
+# rpi-6.18.y bcm2711_defconfig + IPV6=y; strings show built-in
+# drivers/net/ethernet/cadence/macb_main.c, drivers/clk/clk-rp1.c,
+# raspberrypi,rp1-gem/-clocks/-gpio/-pwm, pinctrl-rp1, brcmstb PCIe)
+# tried on bcm2712 with the board dtb; gateway initramfs repacked
+# with the shell on the Pi 5 debug UART (ttyAMA10 instead of the
+# Pi 4's ttyAMA0). Fresh gateway per cell => first sbc- room prefix
+# fd00:10::/64.
+#   sh scripts/pi5v6-fixture.sh   # stages cache/pi5v6/
+#   sbc-emu run --board pi5 \
+#     --kernel cache/pi5v6/Image \
+#     --dtb cache/pi5v6/bcm2712-rpi-5-b.dtb \
+#     --initrd cache/pi5v6/initramfs-gateway.cpio \
+#     --net gateway \
+#     --gateway-url ws://127.0.0.1:5041/api/network-gateway \
+#     --script scripts/pi5v6-slaac.txt --timeout 600
+wait-serial SBCNET_READY
+sleep 3
+serial cat /tmp/lease; cat /proc/net/if_inet6; cat /proc/net/ipv6_route; ifconfig eth0; echo DONE1-$((6*7))\n
+wait-serial DONE1-42
+sleep 8
+serial cat /proc/net/if_inet6; echo DONE2-$((6*7))\n
+wait-serial DONE2-42
+serial ping6 -c 2 -W 3 fe80::1; echo P6LL_RC=$?; ping6 -c 2 -W 3 fd00:10::1; echo P6ULA_RC=$?; echo DONE3-$((6*7))\n
+wait-serial DONE3-42
+quit

@@ -7,8 +7,9 @@
 //! The RP1 I/O chip sits behind the PCIe root complex `pcie2` (`pcie`, `rp1`): its Ethernet,
 //! its two USB hosts and its GPIO are modelled, with its interrupts as MSI-X messages through
 //! MIP0. Not modelled yet (their device-tree nodes are disabled): the RP1's I2C, SPI, UARTs,
-//! PWM, DMA and the rest, the other two PCIe root complexes, Wi-Fi and Bluetooth, display,
-//! video, GPU.
+//! PWM, DMA and the rest, the other two PCIe root complexes, Wi-Fi and Bluetooth, the
+//! HDMI/KMS display pipeline, video, GPU. The display that exists is the firmware
+//! framebuffer handed to Linux as a `simple-framebuffer` (`machine::FB_MEM`).
 pub mod asimov_head;
 pub mod boot;
 pub mod fdt;

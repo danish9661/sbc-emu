@@ -96,6 +96,13 @@ const BOARDS = {
     tm: 'Orange Pi is a trademark of Shenzhen Xunlong Software Co.; Rockchip is a trademark of Rockchip Electronics Co., Ltd. sbc-emu is not affiliated with either.',
     try: ['uname -a', 'cat /proc/device-tree/model; echo', 'grep -c processor /proc/cpuinfo', 'cat /proc/cpuinfo | head -12', 'cat /proc/interrupts', 'free -m', 'dmesg | tail -15'],
   },
+  'pi5': {
+    name: 'Raspberry Pi 5', os: 'pi5', ramMb: 512,
+    lede: 'Raspberry Pi OS’s Pi 5 kernel with the board’s own device tree and a BusyBox shell, booting from scratch on an emulated BCM2712: four 64-bit Cortex-A76 cores (16 KiB pages), the RP1 I/O chip behind PCIe with its Ethernet and USB found by Linux’s own drivers, translated to WebAssembly as they run. Nothing runs on a server.',
+    note: 'Downloads about 20 MB (the emulator, the Pi 5 kernel, its device tree and a small initramfs) and boots Linux, in under 10 seconds on a fast computer.',
+    tm: 'Raspberry Pi is a trademark of Raspberry Pi Ltd. sbc-emu is not affiliated with Raspberry Pi.',
+    try: ['uname -a', 'cat /proc/device-tree/model; echo', 'grep -c processor /proc/cpuinfo', 'cat /proc/cpuinfo | head -12', 'cat /proc/interrupts', 'ip link set eth0 up; sleep 2; udhcpc -i eth0 -n -q', 'ip -4 addr show eth0', 'free -m', 'dmesg | tail -15'],
+  },
   'jetson-nano': {
     name: 'Jetson Nano', os: 'jetson-nano', ramMb: 1024, screen: true,
     lede: 'Debian’s kernel with the board’s own device tree and a BusyBox shell, booting from scratch on an emulated Tegra X1: four 64-bit Cortex-A57 cores, translated to WebAssembly as they run, with HDMI, USB, Ethernet and the Maxwell GPU found by Linux’s own drivers. Nothing runs on a server.',

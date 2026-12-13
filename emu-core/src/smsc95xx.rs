@@ -71,6 +71,14 @@ pub const RX_STS_FT: u32 = 1 << 5;
 /// The largest bulk IN transfer the device builds (the driver's turbo-mode URB is 18944 bytes).
 const BURST_MAX: usize = 18944;
 
+/// The largest Ethernet frame the guest's smsc95xx driver accepts in an RX
+/// transfer: its status size (frame + 4-byte FCS + 2-byte COE checksum) must
+/// not exceed `ETH_FRAME_LEN + 12` (1530), above which `smsc95xx_rx_fixup`
+/// returns 0 and the rest of the URB batch is discarded.
+pub const RX_MAX_FRAME: usize = 1524;
+/// The link MTU (IP packet bytes) oversized TCP frames are segmented to.
+const LINK_MTU: usize = 1500;
+
 /// The internal 10/100 PHY with a 100BASE-TX full-duplex partner.
 #[derive(Clone)]
 pub struct Phy {
@@ -270,9 +278,31 @@ impl Smsc95xx {
     }
 
     /// A frame from the network; dropped while the receiver is off or the queue is full.
+    ///
+    /// Frames larger than [`RX_MAX_FRAME`] cannot be presented to the guest's
+    /// smsc95xx driver at all: Linux `smsc95xx_rx_fixup` rejects any RX status
+    /// size over `ETH_FRAME_LEN + 12` (1530) by returning 0, which discards
+    /// the rest of the whole turbo-mode URB batch queued behind it. The
+    /// gateway's NAT64 path emits such frames (an IPv4 MSS-1460 segment
+    /// translated to IPv6 is a 1520-byte IP packet / 1534-byte Ethernet frame),
+    /// so an oversized TCP frame is re-segmented here, at the wire/NIC
+    /// boundary, into standard 1500-byte-MTU segments a conforming sender on
+    /// this link would have emitted; any other oversized frame is dropped
+    /// singly instead of poisoning its batch.
     pub fn receive(&mut self, frame: &[u8]) {
         if !self.rx_enabled() || !self.phy.link() || self.rx_queue.len() >= 512 || frame.len() < 14 {
             self.rx_dropped += 1;
+            return;
+        }
+        if frame.len() > RX_MAX_FRAME {
+            match segment_tcp(frame) {
+                Some(segs) => {
+                    for s in segs {
+                        if self.rx_queue.len() >= 512 { self.rx_dropped += 1; } else { self.rx_queue.push_back(s); }
+                    }
+                }
+                None => self.rx_dropped += 1,
+            }
             return;
         }
         self.rx_queue.push_back(frame.to_vec());
@@ -334,6 +364,81 @@ impl Smsc95xx {
         let en = self.get(INT_EP_CTL) & 0x000f_ffff;
         (self.get(INT_STS) | if self.phy.irq() { INT_STS_PHY_INT } else { 0 }) & en
     }
+}
+
+/// Re-segment an oversized IPv4/IPv6 TCP frame (IP packet over the link MTU)
+/// into consecutive segments of at most [`LINK_MTU`] IP bytes, mirroring the
+/// sender-side segmentation `lan78xx`'s TSO does on TX: sequence numbers
+/// advance by the payload carved off, PSH/FIN stay on the last segment, CWR
+/// and the NS bit only on the first, IPv4 IDs count up, and the IPv4/TCP (or
+/// IPv6 TCP) checksums are recomputed. Returns `None` for anything else
+/// (non-TCP, fragmented, urgent data, extension headers, malformed lengths):
+/// the caller drops that one frame rather than let the guest driver discard
+/// its whole RX batch.
+pub fn segment_tcp(frame: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let be16 = |b: &[u8]| u16::from_be_bytes([b[0], b[1]]);
+    let (ip, ihl, plen, v6) = match be16(&frame[12..14]) {
+        0x0800 => {
+            let ihl = (frame[14] & 0xf) as usize * 4;
+            if ihl < 20 || frame[14] >> 4 != 4 || frame[14 + 9] != 6 { return None; }
+            if be16(&frame[20..22]) & 0x3fff != 0 { return None; } // fragmented
+            let total = be16(&frame[16..18]) as usize;
+            if total < ihl + 20 || 14 + total > frame.len() { return None; }
+            (14, ihl, total - ihl, false)
+        }
+        0x86dd => {
+            if frame[20] != 6 { return None; } // extension headers not walked
+            let plen = be16(&frame[18..20]) as usize;
+            if plen < 20 || 14 + 40 + plen > frame.len() { return None; }
+            (14, 40, plen, true)
+        }
+        _ => return None,
+    };
+    let tcp = ip + ihl;
+    let thl = (frame[tcp + 12] >> 4) as usize * 4;
+    if thl < 20 || thl > plen { return None; }
+    if frame[tcp + 13] & 0x20 != 0 { return None; } // URG: urgent pointer would be split
+    let payload = &frame[tcp + thl..ip + ihl + plen];
+    if payload.is_empty() || ihl + thl >= LINK_MTU { return None; }
+    let chunk = LINK_MTU - ihl - thl;
+    let seq0 = u32::from_be_bytes(frame[tcp + 4..tcp + 8].try_into().ok()?);
+    let id0 = if v6 { 0 } else { be16(&frame[ip + 4..ip + 6]) };
+    let flags0 = frame[tcp + 13];
+    let n = payload.chunks(chunk).count();
+    let mut out = Vec::with_capacity(n);
+    for (k, piece) in payload.chunks(chunk).enumerate() {
+        let last = k + 1 == n;
+        let mut s = frame[..tcp + thl].to_vec();
+        s.extend_from_slice(piece);
+        let l4len = thl + piece.len();
+        // sequence and flags per segment
+        s[tcp + 4..tcp + 8].copy_from_slice(&seq0.wrapping_add((k * chunk) as u32).to_be_bytes());
+        let mut fl = flags0;
+        if !last { fl &= !(0x01 | 0x08); } // FIN, PSH only on the last segment
+        if k > 0 { fl &= !0x80; s[tcp + 12] &= !1; } // CWR, NS only on the first
+        s[tcp + 13] = fl;
+        if v6 {
+            s[ip + 4..ip + 6].copy_from_slice(&(l4len as u16).to_be_bytes());
+        } else {
+            s[ip + 2..ip + 4].copy_from_slice(&((ihl + l4len) as u16).to_be_bytes());
+            s[ip + 4..ip + 6].copy_from_slice(&id0.wrapping_add(k as u16).to_be_bytes());
+            s[ip + 10] = 0; s[ip + 11] = 0;
+            let c = csum_fold(csum_add(0, &s[ip..ip + ihl]));
+            s[ip + 10..ip + 12].copy_from_slice(&c.to_be_bytes());
+        }
+        s[tcp + 16] = 0; s[tcp + 17] = 0;
+        let mut sum = if v6 {
+            // pseudo-header: addresses, upper-layer length (32-bit), next header
+            csum_add(0, &s[ip + 8..ip + 40]) + ((l4len >> 16) as u32) + (l4len as u32 & 0xffff) + 6
+        } else {
+            csum_add(0, &s[ip + 12..ip + 20]) + 6 + l4len as u32
+        };
+        sum = csum_add(sum, &s[tcp..]);
+        let c = csum_fold(sum);
+        s[tcp + 16..tcp + 18].copy_from_slice(&c.to_be_bytes());
+        out.push(s);
+    }
+    Some(out)
 }
 
 /// A frame as it goes on the wire, from one TX buffer: with the checksum bit in word B (and
@@ -600,6 +705,114 @@ mod tests {
         l.receive(&b);
         assert_eq!(l.data_in(1, 18944).unwrap().len(), 4 + 2 + b.len() + 6);
         assert_eq!(l.rx_queue.len(), 1);
+    }
+
+    /// An IPv6/TCP frame from the gateway's NAT64 (443 -> guest), `payload`
+    /// bytes, correct TCP checksum. Offsets: eth 0..14, v6 14..54, tcp 54...
+    fn tcp6_frame(payload: &[u8], seq: u32, flags: u8) -> Vec<u8> {
+        let mut f = vec![0x02, 0x5b, 0xc0, 0, 3, 1, 0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xdd, 0x86, 0xdd];
+        let plen = 20 + payload.len();
+        f.extend_from_slice(&[0x60, 0, 0, 0, (plen >> 8) as u8, plen as u8, 6, 64]);
+        f.extend_from_slice(&[0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0x14, 0xcf, 0x49, 0x55]);
+        f.extend_from_slice(&[0xfd, 0x00, 0x00, 0x10, 0, 0, 0, 0, 0x5b, 0xc0, 0xff, 0xfe, 0x00, 0x00, 0x03, 0x01]);
+        f.extend_from_slice(&443u16.to_be_bytes());
+        f.extend_from_slice(&43546u16.to_be_bytes());
+        f.extend_from_slice(&seq.to_be_bytes());
+        f.extend_from_slice(&777u32.to_be_bytes());
+        f.extend_from_slice(&[0x50, flags, 0xff, 0xff, 0, 0, 0, 0]);
+        f.extend_from_slice(payload);
+        let l4len = plen as u32;
+        let mut sum = csum_add(0, &f[22..54]) + (l4len >> 16) + (l4len & 0xffff) + 6;
+        sum = csum_add(sum, &f[54..]);
+        let c = csum_fold(sum);
+        f[54 + 16..54 + 18].copy_from_slice(&c.to_be_bytes());
+        f
+    }
+
+    fn tcp6_csum_ok(f: &[u8]) -> bool {
+        let plen = u16::from_be_bytes([f[18], f[19]]) as u32;
+        let mut sum = csum_add(0, &f[22..54]) + (plen >> 16) + (plen & 0xffff) + 6;
+        sum = csum_add(sum, &f[54..54 + plen as usize]);
+        csum_fold(sum) == 0
+    }
+
+    /// Round-4 regression (Pi 3B NAT64 wedge): the gateway's NAT64 emits
+    /// 1534-byte IPv6 frames (IPv4 MSS 1460 translated: IP 1520 > MTU 1500).
+    /// Their RX status size (1540) exceeds the smsc95xx driver's 1530 cap, so
+    /// `smsc95xx_rx_fixup` discards the whole turbo URB batch behind them and
+    /// the guest never ACKs past the SYN. Frames over the cap must reach the
+    /// guest segmented to the link MTU, with the batch behind them intact.
+    #[test]
+    fn oversized_ipv6_tcp_frame_is_segmented_for_the_guest_driver() {
+        let mut l = Smsc95xx::new();
+        up(&mut l);
+        let payload: Vec<u8> = (0..1460).map(|i| (i % 251) as u8).collect();
+        let big = tcp6_frame(&payload, 1000, 0x18);
+        assert_eq!(big.len(), 1534);
+        assert!(tcp6_csum_ok(&big));
+        let small = tcp6_frame(&[7u8; 173], 2460, 0x18);
+        let fin = tcp6_frame(&[], 2633, 0x11);
+        l.receive(&big);
+        l.receive(&small);
+        l.receive(&fin);
+        assert_eq!(l.rx_queue.len(), 4, "1460B segment -> 1440+20, then the small frame and FIN");
+        let q: Vec<Vec<u8>> = l.rx_queue.iter().cloned().collect();
+        assert_eq!(q[0].len(), 1514);
+        assert_eq!(q[1].len(), 94);
+        for f in &q {
+            assert!(f.len() <= RX_MAX_FRAME, "frame {}B over the driver cap", f.len());
+            assert!(tcp6_csum_ok(f), "segment checksum must verify");
+        }
+        let seq = |f: &[u8]| u32::from_be_bytes(f[58..62].try_into().unwrap());
+        assert_eq!((seq(&q[0]), seq(&q[1]), seq(&q[2])), (1000, 2440, 2460));
+        assert_eq!(q[0][54 + 13] & 0x08, 0, "PSH only on the last segment");
+        assert_ne!(q[1][54 + 13] & 0x08, 0);
+        let mut joined = q[0][74..].to_vec();
+        joined.extend_from_slice(&q[1][74..]);
+        assert_eq!(joined, payload);
+        // Walk the packed transfer exactly as smsc95xx_rx_fixup does: every
+        // status size within its cap, frames emerge byte-identical.
+        let t = l.data_in(1, 18944).unwrap();
+        let mut off = 0;
+        let mut got = Vec::new();
+        while off < t.len() {
+            let header = u32::from_le_bytes(t[off..off + 4].try_into().unwrap());
+            let size = (header >> 16) as usize;
+            assert!(size <= 1530, "driver would drop this batch at size {size}");
+            got.push(t[off + 6..off + 6 + size - 6].to_vec()); // strip FCS+COE like the driver
+            let align = (4 - ((size + 2) % 4)) % 4;
+            off += 6 + size + align;
+        }
+        assert_eq!(got, q);
+        assert_eq!(l.rx_dropped, 0);
+    }
+
+    #[test]
+    fn oversized_ipv4_tcp_frame_is_segmented_and_oversized_non_tcp_dropped_singly() {
+        let mut l = Smsc95xx::new();
+        up(&mut l);
+        let big = tcp_frame(1500);
+        assert_eq!(big.len(), 1554);
+        l.receive(&big);
+        assert_eq!(l.rx_queue.len(), 2);
+        let (a, b) = (l.rx_queue[0].clone(), l.rx_queue[1].clone());
+        assert_eq!((a.len(), b.len()), (1514, 94));
+        for f in [&a, &b] {
+            assert_eq!(csum_fold(csum_add(0, &f[14..34])), 0, "IPv4 header checksum");
+            let l4len = (f.len() - 34) as u32;
+            let mut sum = csum_add(0, &f[26..34]) + 6 + l4len;
+            sum = csum_add(sum, &f[34..]);
+            assert_eq!(csum_fold(sum), 0, "TCP checksum");
+        }
+        // an oversized UDP frame has no segmentation: dropped singly, batch unpoisoned
+        let mut udp = tcp6_frame(&[9u8; 1600], 1, 0x10);
+        udp[20] = 17; // next header: UDP in place of the TCP byte layout
+        let before = l.rx_queue.len();
+        l.receive(&udp);
+        assert_eq!(l.rx_queue.len(), before);
+        assert_eq!(l.rx_dropped, 1);
+        l.receive(&tcp6_frame(&[1, 2, 3], 9, 0x10));
+        assert_eq!(l.rx_queue.len(), before + 1);
     }
 
     #[test]

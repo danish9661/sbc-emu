@@ -1,11 +1,22 @@
 // Runs the emulator off the main thread.
-// In:  {type:'start', os:'raspios'|'raspios-snap'|'gpu-demo'|'busybox'|'hello'|'tinker-armbian'|'tinker-busybox'|'orangepi-one'|'orangepi-rv'|'visionfive2'|'orangepi5'|'jetson-nano'|'jetson-nano-gpu'|'jetson-orin-nano'|'jetson-orin-nano-gpu'|'esp32s31', ramMb},
+// In:  {type:'start', os:'raspios'|'raspios-snap'|'gpu-demo'|'busybox'|'hello'|'tinker-armbian'|'tinker-busybox'|'orangepi-one'|'orangepi-rv'|'visionfive2'|'orangepi5'|'pi5'|'jetson-nano'|'jetson-nano-gpu'|'jetson-orin-nano'|'jetson-orin-nano-gpu'|'esp32s31', ramMb},
 //      {type:'start', os:'sd-file', file, ramMb} (a Raspberry Pi SD image the visitor chose: .img, .img.xz, .img.gz),
+//      {type:'start', os:'pi5-sd-file', file, ramMb} (a Raspberry Pi 5 SD image the visitor chose),
 //      {type:'start', os:'pi3-busybox'|'pi3-raspios'|'pi3-sd-file', model, file, ramMb} (a Raspberry Pi 3: model 0 3B+,
 //      1 3B, 2 3A+, 3 Zero 2 W; ramMb 0 = the model's),
 //      {type:'key', usage, down},
 //      {type:'serial', bytes}, {type:'type', text} (typed on the USB keyboard)
 // Out: {type:'status', text}, {type:'uart', text}, {type:'frame', w, h, data}, {type:'stats', ...}
+// The Pi 4 / Pi 3 (incl. Zero 2 W) / Pi 5 boards can reach the real internet through
+// the OpenHW unified gateway (openhw-unified-gateway/, TCP 5041): the worker
+// opens a WebSocket per boot (its own ?sessionId= room) and bridges raw
+// Ethernet frames between the guest's NICs (sbc_net_frame import, called from
+// sbc_run) and the gateway in pure-L2 bridge mode: the gateway owns DHCP
+// (192.168.4.x leases), DNS and NAT, so every guest frame leaves raw and
+// nothing is answered page-side. No gateway running => the guest keeps its
+// stock isolated local network exactly as before. Set ?net=none in the page URL to never try,
+// or ?gw=ws://host:port/path to use another gateway instance; a page served
+// over https needs a wss:// gateway (browsers block mixed content).
 let ex;
 const mem8 = () => new Uint8Array(ex.memory.buffer);
 const t0 = performance.now();
@@ -216,6 +227,69 @@ async function fetchParts(url, label) {
 }
 function copyIn(bytes) { const p = ex.sbc_alloc(bytes.length) >>> 0; mem8().set(bytes, p); return p; }
 
+// ---- external gateway uplink bridge (the Pi 4 and Pi 3/Zero 2 W NICs) ----
+// One WebSocket per boot, in its own gateway room (?sessionId=...). wasm
+// calls the sbc_net_frame import from inside sbc_run: guest frames wasm
+// packed (u16 LE len + bytes each) are sent at once, and the frames that came
+// back from the gateway since the last call are copied out for it to deliver.
+// Gateway messages arrive asynchronously between slices, so nothing here can
+// block the run loop. Without a gateway nothing is sent and the guest keeps
+// its isolated network, exactly as before.
+let netSock = null, netReady = false, netWarned = false, netRoom = null;
+const netIngress = []; // Uint8Arrays from the gateway, waiting for the guest
+function netFrame(n, framesPtr) {
+  // wasm wrote `n` packed frames at framesPtr (u16 LE len + bytes each).
+  if (n > 0 && netSock && netReady) {
+    const m = mem8(); let p = framesPtr >>> 0;
+    for (let i = 0; i < n; i++) {
+      const len = m[p] | (m[p + 1] << 8); p += 2;
+      try { netSock.send(m.slice(p, p + len)); } catch (e) { break; }
+      p += len;
+    }
+  }
+  // Copy gateway replies (up to 256) into the same buffer and report the
+  // BYTE count written (the wasm parse bound is in bytes, not frames).
+  let got = 0, dst = framesPtr >>> 0, room = 64 * 1024;
+  const m = mem8();
+  while (netIngress.length && got < 256) {
+    const f = netIngress[0];
+    if (2 + f.length > room) break;
+    m[dst] = f.length & 0xff; m[dst + 1] = (f.length >> 8) & 0xff;
+    m.set(f, dst + 2);
+    dst += 2 + f.length; room -= 2 + f.length; got++;
+    netIngress.shift();
+  }
+  return dst - (framesPtr >>> 0);
+}
+function netUplinkEnabled(os) {
+  if (!['raspios', 'raspios-snap', 'gpu-demo', 'hello', 'busybox', 'sd-file', 'pi5', 'pi5-sd-file'].includes(os) && !os.startsWith('pi3-')) return false;
+  try {
+    const q = new URLSearchParams(location.search);
+    if (q.get('net') === 'none') return false;
+    return q.get('gw') ?? null;
+  } catch (e) { return null; }
+}
+function openNetUplink(os) {
+  const gw = netUplinkEnabled(os);
+  if (gw === false) return 0;
+  const page = location.protocol === 'https:' ? 'wss:' : location.protocol === 'http:' ? 'ws:' : 'ws:';
+  const url = gw || `${page}//${location.hostname || '127.0.0.1'}:5041/api/network-gateway`;
+  const room = `${os}-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`;
+  netRoom = room;
+  try {
+    netSock = new WebSocket(`${url}?sessionId=${encodeURIComponent(room)}`);
+  } catch (e) { netSock = null; return 0; }
+  netSock.binaryType = 'arraybuffer';
+  netSock.onopen = () => { netReady = true; postMessage({ type: 'status', text: `network: through the gateway (${url.split('?')[0]}, room ${room}) — the guest reaches the host's network` }); };
+  netSock.onmessage = (e) => { if (e.data instanceof ArrayBuffer && netIngress.length < 512) netIngress.push(new Uint8Array(e.data)); };
+  netSock.onerror = () => { netReady = false; };
+  netSock.onclose = () => {
+    const was = netReady; netReady = false; netSock = null;
+    if (was && !netWarned) { netWarned = true; postMessage({ type: 'status', text: 'network: the gateway connection closed — the guest network is isolated again' }); }
+  };
+  return 7; // Ethernet + Wi-Fi station both uplink in gateway bridge mode (bit 2), once the socket opens
+}
+
 // ---- JIT: each compiled block is a small module installed in the emulator's function table
 let jitFree = [], jitUsed = [];
 function jitCompile(ptr, len) {
@@ -238,8 +312,12 @@ function jitReset() {
 
 async function start(os, ramMb, jit, file, model = 0) {
   postMessage({ type: 'status', text: 'loading emulator…' });
-  const { instance } = await WebAssembly.instantiateStreaming(fetch('wasm/sbc-emu.wasm'), { env: { sbc_disk_read: diskRead, sbc_jit_compile: jitCompile, sbc_jit_reset: jitReset, sbc_host_now_ms: () => performance.now() } });
+  const { instance } = await WebAssembly.instantiateStreaming(fetch('wasm/sbc-emu.wasm'), { env: { sbc_disk_read: diskRead, sbc_jit_compile: jitCompile, sbc_jit_reset: jitReset, sbc_host_now_ms: () => performance.now(), sbc_net_frame: netFrame } });
   ex = instance.exports;
+  // Pi 4 / Pi 3 (incl. Zero 2 W): bring the gateway uplink up before the
+  // machine is built, so its networks carry the external flag from the
+  // first frame. Other boards keep their isolated networks.
+  ex.sbc_net_mode(netUplinkEnabled(os) === false ? 0 : openNetUplink(os));
   if (os.startsWith('pi3-')) {
     // Raspberry Pi 3 family (BCM2837, four Cortex-A53s): the Pi kernel with a BusyBox initramfs
     // (its shell on the mini UART), or an SD card image booted like the firmware does
@@ -270,6 +348,40 @@ async function start(os, ramMb, jit, file, model = 0) {
     if (r !== 0) throw new Error(`the kernel did not start (${r})`);
     if (jit) ex.sbc_jit(1);
     frameEvery = 66;
+    postMessage({ type: 'status', text: 'booting…' });
+    loop();
+    return;
+  }
+  if (os === 'pi5') {
+    // Raspberry Pi 5 (BCM2712 + RP1, four Cortex-A76s): the stock Pi 5 kernel
+    // (kernel_2712.img, gzip'd) and bcm2712-rpi-5-b.dtb with a BusyBox initramfs
+    // (mkinitramfs --board pi5, scripts/pi5-kernel.txt; tools/wasm-build.sh stages
+    // cache/pi5 into assets/pi5), shell on the debug UART (ttyAMA10). The RP1
+    // Ethernet reaches the gateway when the uplink above is enabled.
+    postMessage({ type: 'status', text: 'loading the Pi 5 kernel, device tree and initramfs…' });
+    const [kernel, dtb, initrd] = await Promise.all([['Image.gz', true], ['bcm2712-rpi-5-b.dtb', false], ['initramfs.cpio.gz', false]]
+      .map(([f, gz]) => fetchBytes(`assets/pi5/${f}`, gz)));
+    if (ex.sbc_boot_pi5(ramMb, copyIn(kernel), kernel.length, copyIn(dtb), dtb.length, copyIn(initrd), initrd.length, 0, 0) !== 0) throw new Error('boot setup failed');
+    if (jit) ex.sbc_jit(1);
+    frameEvery = 100;
+    postMessage({ type: 'status', text: 'booting…' });
+    loop();
+    return;
+  }
+  if (os === 'pi5-sd-file') {
+    // Raspberry Pi 5 (BCM2712 + RP1) from an SD card image the visitor chose, booted like
+    // the firmware does (config.txt with its [pi5] sections, kernel_2712.img first,
+    // bcm2712-rpi-5-b.dtb from the boot partition), shell on the debug UART (ttyAMA10).
+    // The card is read where it is (openCard) and writes stay in the emulator's overlay.
+    if (!file) throw new Error('pi5-sd-file needs the chosen card image');
+    const c = await openCard(file);
+    card = c.card;
+    postMessage({ type: 'status', text: `firmware: reading config.txt and kernel_2712.img from ${file.name} (${(c.size / 2 ** 30).toFixed(2)} GiB card, ${c.how})…` });
+    const r = ex.sbc_boot_pi5_sd(ramMb, c.size / 512);
+    if (r === -2) throw new Error(`${file.name} has no Raspberry Pi 5 boot partition (config.txt and a kernel on a FAT partition): is it a 64-bit image for the Pi 5?`);
+    if (r !== 0) throw new Error(`the kernel on ${file.name} did not start (${r})`);
+    if (jit) ex.sbc_jit(1);
+    frameEvery = 100;
     postMessage({ type: 'status', text: 'booting…' });
     loop();
     return;
